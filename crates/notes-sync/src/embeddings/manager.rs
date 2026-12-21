@@ -467,7 +467,7 @@ mod persistence_tests {
                 "Tomatoes need full sun and consistent watering to thrive.",
             ),
             note(
-                "journal/2026-09-04.md",
+                "episodes/2026-09-04.md",
                 "Spent the morning debugging the embedding cache and walking the dog.",
             ),
         ]
@@ -547,10 +547,10 @@ mod persistence_tests {
             "knowledge/rust.md",
             "Rust ownership makes data races impossible at compile time.",
         );
-        after.truncate(2); // "journal/2026-09-04.md" deleted
+        after.truncate(2); // "episodes/2026-09-04.md" deleted
 
         let second = new_manager(vault.path()).await;
-        second.invalidate("journal/2026-09-04.md").await;
+        second.invalidate("episodes/2026-09-04.md").await;
         let results = second.get_embeddings_batch(&after).await.unwrap();
 
         assert_eq!(
@@ -559,13 +559,13 @@ mod persistence_tests {
             "only the edited note is re-encoded"
         );
         assert_eq!(results.len(), 2);
-        assert!(results.iter().all(|(p, _)| p != "journal/2026-09-04.md"));
+        assert!(results.iter().all(|(p, _)| p != "episodes/2026-09-04.md"));
 
         // The completed batch flushed the invalidation's dirtiness: the
         // snapshot no longer holds the deleted note.
         let envelope = read_envelope(vault.path());
         assert_eq!(envelope.entries.len(), 2);
-        assert!(!envelope.entries.contains_key("journal/2026-09-04.md"));
+        assert!(!envelope.entries.contains_key("episodes/2026-09-04.md"));
         let edited_hash = compute_hash(&after[0].1);
         assert_eq!(
             envelope.entries["knowledge/rust.md"].content_hash,
@@ -590,7 +590,7 @@ mod persistence_tests {
 
         // A search touching only the remaining note (all cache hits) flushes.
         let results = manager
-            .get_embeddings_batch(&[note("journal/2026-09-04.md", &notes[2].1)])
+            .get_embeddings_batch(&[note("episodes/2026-09-04.md", &notes[2].1)])
             .await
             .unwrap();
         assert_eq!(results.len(), 1);
@@ -598,7 +598,7 @@ mod persistence_tests {
 
         let envelope = read_envelope(vault.path());
         assert_eq!(envelope.entries.len(), 1);
-        assert!(envelope.entries.contains_key("journal/2026-09-04.md"));
+        assert!(envelope.entries.contains_key("episodes/2026-09-04.md"));
     }
 
     /// A different model fingerprint invalidates the whole snapshot: rebuild,
@@ -792,7 +792,7 @@ mod persistence_tests {
             .embedding = vec![1e20; EMBEDDING_DIM];
         envelope
             .entries
-            .get_mut("journal/2026-09-04.md")
+            .get_mut("episodes/2026-09-04.md")
             .unwrap()
             .embedding = vec![1e-25; EMBEDDING_DIM];
         write_envelope(vault.path(), &envelope);

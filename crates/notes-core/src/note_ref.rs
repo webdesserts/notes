@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 pub const COMMON_SEARCH_PATHS: &[&str] = &[
     "", // Root
     "knowledge",
-    "journal",
     "projects",
 ];
 
@@ -16,9 +15,8 @@ pub const COMMON_SEARCH_PATHS: &[&str] = &[
 enum PathPriority {
     Root = 0,
     Knowledge = 1,
-    Journal = 2,
-    Projects = 3,
-    Other = 4,
+    Projects = 2,
+    Other = 3,
 }
 
 fn get_priority(path: &str) -> PathPriority {
@@ -26,8 +24,6 @@ fn get_priority(path: &str) -> PathPriority {
         PathPriority::Root
     } else if path.starts_with("knowledge/") {
         PathPriority::Knowledge
-    } else if path.starts_with("journal/") {
-        PathPriority::Journal
     } else if path.starts_with("projects/") {
         PathPriority::Projects
     } else {
@@ -37,7 +33,7 @@ fn get_priority(path: &str) -> PathPriority {
 
 /// Resolve a note path from available options using priority order.
 ///
-/// Priority: root → knowledge/ → journal/ → projects/ → others
+/// Priority: root → knowledge/ → projects/ → others
 ///
 /// Returns the best matching path, or None if no paths provided.
 pub fn resolve_note_path(available_paths: &[&str]) -> Option<String> {
@@ -187,27 +183,24 @@ mod tests {
     }
 
     #[test]
-    fn resolve_prioritizes_knowledge_over_journal() {
-        let paths = vec!["journal/Note", "knowledge/Note"];
+    fn resolve_prioritizes_knowledge_over_projects() {
+        let paths = vec!["projects/Note", "knowledge/Note"];
         let result = resolve_note_path(&paths);
         assert_eq!(result, Some("knowledge/Note".to_string()));
     }
 
     #[test]
-    fn resolve_prioritizes_journal_over_other_folders() {
-        let paths = vec!["other/Note", "journal/Note"];
+    fn resolve_prioritizes_projects_over_other_folders() {
+        let paths = vec!["other/Note", "projects/Note"];
         let result = resolve_note_path(&paths);
-        assert_eq!(result, Some("journal/Note".to_string()));
+        assert_eq!(result, Some("projects/Note".to_string()));
     }
 
     // generateSearchPaths tests
     #[test]
     fn generate_common_search_paths() {
         let paths = generate_search_paths("Test");
-        assert_eq!(
-            paths,
-            vec!["Test", "knowledge/Test", "journal/Test", "projects/Test"]
-        );
+        assert_eq!(paths, vec!["Test", "knowledge/Test", "projects/Test"]);
     }
 
     // normalizeNoteReference tests

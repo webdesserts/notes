@@ -88,7 +88,6 @@ The server is read-only by default - it indexes your existing notes but won't mo
 The memory system organizes notes into categories:
 
 - **Temporary notes** (`Working Memory.md`, `Log.md`) - Scratchpad and activity log, frequently rewritten
-- **Periodic notes** (`journal/`) - Weekly summaries that persist longer
 - **Project notes** (`projects/`) - Context for specific codebases
 - **Permanent notes** (`knowledge/`) - Stable reference material
 
@@ -98,7 +97,6 @@ The memory system organizes notes into categories:
 |------|---------|-------------|
 | `Working Memory.md` | Scratchpad for active work | Yes |
 | `Log.md` | Chronological session activity | Yes |
-| `journal/YYYY-wNN.md` | Weekly summaries and notes | Current week only |
 | `projects/*.md` | Project-specific context | Matched by git remote URL or directory name |
 | `knowledge/*.md` | Stable long-term notes | On demand |
 

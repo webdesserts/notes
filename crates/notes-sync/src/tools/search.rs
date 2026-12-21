@@ -31,8 +31,8 @@ const GRAPH_WEIGHT: f32 = 0.3;
 /// Number of top graph-proximity notes recommend considers besides the semantic matches
 const GRAPH_CANDIDATES: usize = 20;
 /// Vault folders `recommend` never surfaces: retired notes (`archive/`) and
-/// private notes (`personal/`, `journal/`). Matched from the path root.
-const EXCLUDED_RECOMMEND_PREFIXES: [&str; 3] = ["archive/", "personal/", "journal/"];
+/// private notes (`personal/`). Matched from the path root.
+const EXCLUDED_RECOMMEND_PREFIXES: [&str; 2] = ["archive/", "personal/"];
 
 /// Whether `path` (vault-relative) lies under one of `EXCLUDED_RECOMMEND_PREFIXES`.
 fn is_excluded_recommend_path(path: &str) -> bool {
@@ -587,12 +587,11 @@ mod tests {
     }
 
     #[test]
-    fn test_rank_skips_personal_and_journal() {
+    fn test_rank_skips_personal() {
         let sem = semantic(&[
-            ("personal/journal/2025-w43.md", 0.9),
-            ("journal/2026-w44.md", 0.85),
+            ("personal/notes/2025.md", 0.9),
             ("projects/live.md", 0.6),
-            ("knowledge/journal/notes.md", 0.5),
+            ("knowledge/personal/notes.md", 0.5),
         ]);
         let gr = graph(&[("personal/misc/x.md", 1.0), ("projects/live.md", 0.2)]);
         let results = rank_recommendations(&sem, &gr, &HashSet::new(), 5);
@@ -600,7 +599,7 @@ mod tests {
         let paths: Vec<&str> = results.iter().map(|r| r.path.as_str()).collect();
         assert_eq!(
             paths,
-            vec!["projects/live.md", "knowledge/journal/notes.md"]
+            vec!["projects/live.md", "knowledge/personal/notes.md"]
         );
     }
 
@@ -636,9 +635,8 @@ mod tests {
     #[test]
     fn test_is_excluded_recommend_path() {
         assert!(is_excluded_recommend_path("archive/old.md"));
-        assert!(is_excluded_recommend_path("personal/journal/2025-w43.md"));
-        assert!(is_excluded_recommend_path("journal/2026-w44.md"));
-        assert!(!is_excluded_recommend_path("projects/journal.md"));
+        assert!(is_excluded_recommend_path("personal/notes/2025.md"));
+        assert!(!is_excluded_recommend_path("projects/archive.md"));
         assert!(!is_excluded_recommend_path("knowledge/personal/x.md"));
         assert!(!is_excluded_recommend_path("archived.md"));
     }
