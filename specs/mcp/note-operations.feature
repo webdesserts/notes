@@ -45,3 +45,23 @@ Feature: Note operations
     When the agent moves "Note" to "knowledge/Note"
     Then the note lives at knowledge/Note.md
     And no graph lookup is performed for the destination
+
+  # --- Search, recommendations & folder exclusions ---
+
+  Scenario: Search and recommend exclude archive/ and private/ by default while keeping personal/ searchable
+    Given notes exist under archive/, private/, personal/, and plans/
+    When the agent runs search or recommend without include_folders
+    Then results under archive/ and private/ are omitted
+    And results under personal/ and plans/ remain eligible
+
+  Scenario: Search surfaces excluded folders when explicitly requested via include_folders
+    Given notes exist under archive/ and private/
+    When the agent runs search with include_folders ["archive/"]
+    Then matching notes under archive/ are eligible
+    And notes under private/ remain omitted
+
+  Scenario: Backlinks and note info do not leak private/ notes
+    Given knowledge/Target.md is linked from both private/Secret.md and personal/Public.md
+    When the agent queries backlinks or get_note_info for "Target"
+    Then personal/Public is included
+    And private/Secret is omitted

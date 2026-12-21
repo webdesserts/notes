@@ -22,24 +22,65 @@ static WIKI_LINK_RE: Lazy<Regex> =
 static WHITESPACE_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\s+").expect("Invalid whitespace regex"));
 
-/// Hardcoded search parameters
-const TOP_K: usize = 10;
+/// Default and maximum search result limits
+const DEFAULT_SEARCH_LIMIT: usize = 10;
+const MAX_SEARCH_LIMIT: usize = 50;
 const MIN_SIMILARITY: f32 = 0.3;
 
 /// Weight of the graph score in recommend's additive score
 const GRAPH_WEIGHT: f32 = 0.3;
 /// Number of top graph-proximity notes recommend considers besides the semantic matches
 const GRAPH_CANDIDATES: usize = 20;
-/// Vault folders `recommend` never surfaces: retired notes (`archive/`) and
-/// private notes (`personal/`). Matched from the path root.
-const EXCLUDED_RECOMMEND_PREFIXES: [&str; 2] = ["archive/", "personal/"];
+/// Vault folders excluded by default from `search` and `recommend`: retired notes
+/// (`archive/`) and private notes (`private/`). `personal/` stays searchable by default.
+const DEFAULT_EXCLUDED_PREFIXES: [&str; 2] = ["archive/", "private/"];
 
-/// Whether `path` (vault-relative) lies under one of `EXCLUDED_RECOMMEND_PREFIXES`.
-fn is_excluded_recommend_path(path: &str) -> bool {
-    EXCLUDED_RECOMMEND_PREFIXES
-        .iter()
-        .any(|prefix| path.starts_with(prefix))
+/// Normalize a folder prefix for opt-in matching (trims whitespace and slashes,
+/// appends a single trailing `/`). Returns `None` for empty/root inputs so an
+/// empty string cannot bypass default exclusions.
+fn normalize_folder_prefix(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(format!("{trimmed}/"))
 }
+
+/// Whether `path` (vault-relative) is excluded given `include_folders` opt-ins.
+fn is_path_excluded(path: &str, include_folders: &[String]) -> bool {
+    let path = path.trim_start_matches('/');
+    let default_excluded = DEFAULT_EXCLUDED_PREFIXES
+        .iter()
+        .any(|prefix| path.starts_with(prefix));
+    if !default_excluded {
+        return false;
+    }
+    !include_folders
+        .iter()
+        .filter_map(|folder| normalize_folder_prefix(folder))
+        .any(|prefix| path.starts_with(&prefix))
+}
+
+/// Whether `path` (vault-relative) matches an optional `path_prefix` filter.
+fn matches_path_prefix(path: &str, path_prefix: Option<&str>) -> bool {
+    let Some(raw) = path_prefix else {
+        return true;
+    };
+    let trimmed = raw.trim().trim_start_matches('/');
+    if trimmed.is_empty() {
+        return true;
+    }
+    let path = path.trim_start_matches('/');
+    if trimmed.ends_with('/') {
+        path.starts_with(trimmed)
+    } else {
+        path == trimmed
+            || path
+                .strip_prefix(trimmed)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
+}
+
 const DEFAULT_RECOMMEND_LIMIT: usize = 5;
 const MAX_RECOMMEND_LIMIT: usize = 20;
 
@@ -80,12 +121,22 @@ pub async fn execute(
     vault_path: &Path,
     graph: &GraphIndex,
     embeddings: &EmbeddingManager,
-    query: &str,
-    debug: bool,
+    params: &crate::SearchParams,
 ) -> Result<CallToolResult, ErrorData> {
-    tracing::info!(query_len = query.len(), "Starting search");
+    let limit = params
+        .limit
+        .unwrap_or(DEFAULT_SEARCH_LIMIT)
+        .clamp(1, MAX_SEARCH_LIMIT);
 
-    let (note_refs, remaining_text) = parse_query(query);
+    tracing::info!(
+        query_len = params.query.len(),
+        limit,
+        include_folders = params.include_folders.len(),
+        has_path_prefix = params.path_prefix.is_some(),
+        "Starting search"
+    );
+
+    let (note_refs, remaining_text) = parse_query(&params.query);
     let context = prepare(vault_path, graph, embeddings, &note_refs, &remaining_text).await?;
 
     if context.note_embeddings.is_empty() {
@@ -94,36 +145,26 @@ pub async fn execute(
         )]));
     }
 
-    let mut results: Vec<SearchResult> = Vec::new();
-    if let Some(query_embedding) = &context.query_embedding {
-        for (path, embedding) in &context.note_embeddings {
-            let semantic_score =
-                EmbeddingManager::cosine_similarity(query_embedding, embedding).unwrap_or(0.0);
+    let semantic: Vec<(String, f32)> = match &context.query_embedding {
+        Some(query_embedding) => context
+            .note_embeddings
+            .iter()
+            .map(|(path, embedding)| {
+                let score =
+                    EmbeddingManager::cosine_similarity(query_embedding, embedding).unwrap_or(0.0);
+                (path.clone(), score)
+            })
+            .collect(),
+        None => Vec::new(),
+    };
 
-            if semantic_score < MIN_SIMILARITY {
-                continue;
-            }
-
-            let graph_score = context.graph_scores.get(path).copied().unwrap_or(0.0) as f32;
-
-            // Apply multiplicative boost, capped at 100%
-            let final_score = (semantic_score * (1.0 + graph_score)).min(1.0);
-
-            results.push(SearchResult {
-                note_name: note_name(path),
-                path: path.clone(),
-                semantic_score,
-                graph_score,
-                final_score,
-            });
-        }
-    }
-
-    // Sort by final score descending
-    results.sort_by(|a, b| b.final_score.total_cmp(&a.final_score));
-
-    // Trim to top K
-    results.truncate(TOP_K);
+    let results = rank_search_results(
+        &semantic,
+        &context.graph_scores,
+        &params.include_folders,
+        params.path_prefix.as_deref(),
+        limit,
+    );
 
     tracing::info!(
         results = results.len(),
@@ -132,9 +173,48 @@ pub async fn execute(
     );
 
     // Format output
-    let output = format_results(&note_refs, &remaining_text, &results, debug);
+    let output = format_results(&note_refs, &remaining_text, &results, params.debug);
 
     Ok(CallToolResult::success(vec![Content::text(output)]))
+}
+
+/// Filter, boost, sort, and truncate search candidates.
+fn rank_search_results(
+    semantic: &[(String, f32)],
+    graph_scores: &HashMap<String, f64>,
+    include_folders: &[String],
+    path_prefix: Option<&str>,
+    limit: usize,
+) -> Vec<SearchResult> {
+    let limit = limit.clamp(1, MAX_SEARCH_LIMIT);
+    let mut results: Vec<SearchResult> = semantic
+        .iter()
+        .filter(|(path, semantic_score)| {
+            *semantic_score >= MIN_SIMILARITY
+                && !is_path_excluded(path, include_folders)
+                && matches_path_prefix(path, path_prefix)
+        })
+        .map(|(path, semantic_score)| {
+            let graph_score = graph_scores.get(path).copied().unwrap_or(0.0) as f32;
+            // Apply multiplicative boost, capped at 100%
+            let final_score = (*semantic_score * (1.0 + graph_score)).min(1.0);
+            SearchResult {
+                note_name: note_name(path),
+                path: path.clone(),
+                semantic_score: *semantic_score,
+                graph_score,
+                final_score,
+            }
+        })
+        .collect();
+
+    results.sort_by(|a, b| {
+        b.final_score
+            .total_cmp(&a.final_score)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    results.truncate(limit);
+    results
 }
 
 /// Execute the Recommend tool.
@@ -142,37 +222,39 @@ pub async fn execute(
 /// Seeds come from `seeds` plus any [[wiki-links]] in `query`. Candidates are the
 /// notes with semantic similarity >= MIN_SIMILARITY plus the top GRAPH_CANDIDATES
 /// by graph proximity; score = semantic + GRAPH_WEIGHT * graph (not capped).
-/// Seed notes and `exclude` (paths or names) never appear in the results.
+/// Seed notes, `exclude` (paths or names), and default-excluded folders
+/// (`archive/`, `private/` unless opted in via `include_folders`) never appear
+/// in the results.
 pub async fn recommend(
     vault_path: &Path,
     graph: &GraphIndex,
     embeddings: &EmbeddingManager,
-    query: &str,
-    seeds: &[String],
-    exclude: &[String],
-    limit: Option<usize>,
+    params: &crate::RecommendParams,
 ) -> Result<CallToolResult, ErrorData> {
-    let (mut note_refs, remaining_text) = parse_query(query);
-    for seed in seeds {
+    let (mut note_refs, remaining_text) = parse_query(&params.query);
+    for seed in &params.seeds {
         if !note_refs.contains(seed) {
             note_refs.push(seed.clone());
         }
     }
-    let limit = limit
+    let limit = params
+        .limit
         .unwrap_or(DEFAULT_RECOMMEND_LIMIT)
         .clamp(1, MAX_RECOMMEND_LIMIT);
 
     tracing::info!(
         query_len = remaining_text.len(),
         seeds = note_refs.len(),
-        exclude = exclude.len(),
+        exclude = params.exclude.len(),
+        exclude_sections = params.exclude_sections.len(),
+        include_folders = params.include_folders.len(),
         "Starting recommend"
     );
 
     let context = prepare(vault_path, graph, embeddings, &note_refs, &remaining_text).await?;
 
     let mut excluded: HashSet<String> = context.seed_paths.iter().cloned().collect();
-    for note_ref in exclude {
+    for note_ref in &params.exclude {
         excluded.extend(resolve_note_ref(graph, note_ref));
     }
 
@@ -189,7 +271,13 @@ pub async fn recommend(
         None => Vec::new(),
     };
 
-    let results = rank_recommendations(&semantic, &context.graph_scores, &excluded, limit);
+    let results = rank_recommendations(
+        &semantic,
+        &context.graph_scores,
+        &excluded,
+        &params.include_folders,
+        limit,
+    );
 
     tracing::info!(results = results.len(), "Recommend complete");
 
@@ -205,6 +293,7 @@ fn rank_recommendations(
     semantic: &[(String, f32)],
     graph_scores: &HashMap<String, f64>,
     excluded: &HashSet<String>,
+    include_folders: &[String],
     limit: usize,
 ) -> Vec<Recommendation> {
     let semantic_by_path: HashMap<&str, f32> = semantic
@@ -220,7 +309,9 @@ fn rank_recommendations(
 
     let mut by_graph: Vec<(&str, f64)> = graph_scores
         .iter()
-        .filter(|(path, _)| !excluded.contains(path.as_str()) && !is_excluded_recommend_path(path))
+        .filter(|(path, _)| {
+            !excluded.contains(path.as_str()) && !is_path_excluded(path, include_folders)
+        })
         .map(|(path, score)| (path.as_str(), *score))
         .collect();
     by_graph.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
@@ -233,7 +324,7 @@ fn rank_recommendations(
 
     let mut results: Vec<Recommendation> = candidates
         .into_iter()
-        .filter(|path| !excluded.contains(*path) && !is_excluded_recommend_path(path))
+        .filter(|path| !excluded.contains(*path) && !is_path_excluded(path, include_folders))
         .map(|path| {
             let semantic = semantic_by_path.get(path).copied().unwrap_or(0.0);
             let graph = graph_scores.get(path).copied().unwrap_or(0.0) as f32;
@@ -546,7 +637,7 @@ mod tests {
     fn test_rank_adds_graph_only_candidates() {
         let sem = semantic(&[("a.md", 0.6), ("b.md", 0.1)]);
         let gr = graph(&[("b.md", 1.0)]);
-        let results = rank_recommendations(&sem, &gr, &HashSet::new(), 5);
+        let results = rank_recommendations(&sem, &gr, &HashSet::new(), &[], 5);
 
         let paths: Vec<&str> = results.iter().map(|r| r.path.as_str()).collect();
         assert_eq!(paths, vec!["a.md", "b.md"]);
@@ -558,7 +649,7 @@ mod tests {
     fn test_rank_scores_are_uncapped_and_ordered() {
         let sem = semantic(&[("x/a.md", 0.9), ("b.md", 0.95)]);
         let gr = graph(&[("x/a.md", 1.0), ("b.md", 0.1)]);
-        let results = rank_recommendations(&sem, &gr, &HashSet::new(), 5);
+        let results = rank_recommendations(&sem, &gr, &HashSet::new(), &[], 5);
 
         assert_eq!(results[0].path, "x/a.md");
         assert!(results[0].score > 1.0);
@@ -570,37 +661,137 @@ mod tests {
         let sem = semantic(&[("a.md", 0.9), ("b.md", 0.8), ("c.md", 0.7), ("d.md", 0.2)]);
         let gr = graph(&[("seed.md", 1.0), ("a.md", 0.5)]);
         let excluded: HashSet<String> = ["seed.md", "a.md"].iter().map(|s| s.to_string()).collect();
-        let results = rank_recommendations(&sem, &gr, &excluded, 2);
+        let results = rank_recommendations(&sem, &gr, &excluded, &[], 2);
 
         let paths: Vec<&str> = results.iter().map(|r| r.path.as_str()).collect();
         assert_eq!(paths, vec!["b.md", "c.md"]);
     }
 
     #[test]
-    fn test_rank_skips_archive() {
-        let sem = semantic(&[("archive/old.md", 0.95), ("projects/live.md", 0.6)]);
-        let gr = graph(&[("archive/README.md", 1.0), ("projects/live.md", 0.2)]);
-        let results = rank_recommendations(&sem, &gr, &HashSet::new(), 5);
-
-        let paths: Vec<&str> = results.iter().map(|r| r.path.as_str()).collect();
-        assert_eq!(paths, vec!["projects/live.md"]);
-    }
-
-    #[test]
-    fn test_rank_skips_personal() {
+    fn test_rank_skips_archive_and_private_but_keeps_personal() {
         let sem = semantic(&[
+            ("archive/old.md", 0.95),
+            ("private/secret.md", 0.92),
             ("personal/notes/2025.md", 0.9),
             ("projects/live.md", 0.6),
-            ("knowledge/personal/notes.md", 0.5),
+            ("knowledge/private/notes.md", 0.5),
         ]);
-        let gr = graph(&[("personal/misc/x.md", 1.0), ("projects/live.md", 0.2)]);
-        let results = rank_recommendations(&sem, &gr, &HashSet::new(), 5);
+        let gr = graph(&[
+            ("archive/README.md", 1.0),
+            ("private/diary.md", 1.0),
+            ("personal/misc/x.md", 0.8),
+            ("projects/live.md", 0.2),
+        ]);
+        let results = rank_recommendations(&sem, &gr, &HashSet::new(), &[], 5);
 
         let paths: Vec<&str> = results.iter().map(|r| r.path.as_str()).collect();
         assert_eq!(
             paths,
-            vec!["projects/live.md", "knowledge/personal/notes.md"]
+            vec![
+                "personal/notes/2025.md",
+                "projects/live.md",
+                "knowledge/private/notes.md",
+                "personal/misc/x.md",
+            ]
         );
+    }
+
+    #[test]
+    fn test_rank_recommendations_include_folders_opt_in() {
+        let sem = semantic(&[
+            ("archive/old.md", 0.95),
+            ("private/secret.md", 0.9),
+            ("projects/live.md", 0.6),
+        ]);
+        let gr = graph(&[("archive/README.md", 1.0), ("private/diary.md", 1.0)]);
+
+        let results = rank_recommendations(&sem, &gr, &HashSet::new(), &["archive".to_string()], 5);
+        let paths: Vec<&str> = results.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec!["archive/old.md", "projects/live.md", "archive/README.md"]
+        );
+    }
+
+    #[test]
+    fn test_rank_search_excludes_archive_and_private_but_keeps_personal() {
+        let sem = semantic(&[
+            ("archive/old.md", 0.95),
+            ("private/secret.md", 0.92),
+            ("personal/goals.md", 0.85),
+            ("plans/search.md", 0.7),
+        ]);
+        let results = rank_search_results(&sem, &HashMap::new(), &[], None, 10);
+        let paths: Vec<&str> = results.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, vec!["personal/goals.md", "plans/search.md"]);
+    }
+
+    #[test]
+    fn test_rank_search_include_folders_and_path_prefix_and_limit() {
+        let sem = semantic(&[
+            ("archive/old.md", 0.95),
+            ("archive/journal/2025.md", 0.93),
+            ("private/secret.md", 0.92),
+            ("plans/a.md", 0.8),
+            ("plans/sub/b.md", 0.75),
+            ("plans-old/c.md", 0.9),
+        ]);
+
+        // Opt into archive/ (normalizing missing trailing slash); private/ stays excluded
+        let with_archive =
+            rank_search_results(&sem, &HashMap::new(), &["archive".to_string()], None, 10);
+        let paths: Vec<&str> = with_archive.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "archive/old.md",
+                "archive/journal/2025.md",
+                "plans-old/c.md",
+                "plans/a.md",
+                "plans/sub/b.md",
+            ]
+        );
+
+        // Opt into private/
+        let with_private = rank_search_results(
+            &sem,
+            &HashMap::new(),
+            &["private/".to_string()],
+            Some("private/"),
+            10,
+        );
+        assert_eq!(
+            with_private
+                .iter()
+                .map(|r| r.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["private/secret.md"]
+        );
+
+        // path_prefix filters accurately without matching sibling prefix plans-old/
+        let plans_only = rank_search_results(&sem, &HashMap::new(), &[], Some("plans"), 10);
+        assert_eq!(
+            plans_only
+                .iter()
+                .map(|r| r.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["plans/a.md", "plans/sub/b.md"]
+        );
+
+        // path_prefix does not bypass default exclusions without include_folders
+        let private_blocked = rank_search_results(&sem, &HashMap::new(), &[], Some("private/"), 10);
+        assert!(private_blocked.is_empty());
+
+        // limit clamps cleanly (0 -> 1, 100 -> 50)
+        let clamped_low = rank_search_results(&sem, &HashMap::new(), &[], None, 0);
+        assert_eq!(clamped_low.len(), 1);
+        assert_eq!(clamped_low[0].path, "plans-old/c.md");
+
+        let many: Vec<(String, f32)> = (0..60)
+            .map(|i| (format!("plans/note-{i:02}.md"), 0.8))
+            .collect();
+        let clamped_high = rank_search_results(&many, &HashMap::new(), &[], None, 100);
+        assert_eq!(clamped_high.len(), MAX_SEARCH_LIMIT);
     }
 
     /// Query text (and the ref-name fallback) is encoded ephemerally: neither
@@ -633,12 +824,45 @@ mod tests {
     }
 
     #[test]
-    fn test_is_excluded_recommend_path() {
-        assert!(is_excluded_recommend_path("archive/old.md"));
-        assert!(is_excluded_recommend_path("personal/notes/2025.md"));
-        assert!(!is_excluded_recommend_path("projects/archive.md"));
-        assert!(!is_excluded_recommend_path("knowledge/personal/x.md"));
-        assert!(!is_excluded_recommend_path("archived.md"));
+    fn test_is_path_excluded() {
+        assert!(is_path_excluded("archive/old.md", &[]));
+        assert!(is_path_excluded("archive/journal/2025.md", &[]));
+        assert!(is_path_excluded("private/secret.md", &[]));
+        assert!(!is_path_excluded("personal/notes/2025.md", &[]));
+        assert!(!is_path_excluded("projects/archive.md", &[]));
+        assert!(!is_path_excluded("knowledge/private/x.md", &[]));
+        assert!(!is_path_excluded("archived.md", &[]));
+
+        // Opt-in normalization & empty-string guard
+        assert!(!is_path_excluded(
+            "archive/old.md",
+            &["archive".to_string()]
+        ));
+        assert!(!is_path_excluded(
+            "archive/old.md",
+            &["/archive/".to_string()]
+        ));
+        assert!(is_path_excluded(
+            "private/secret.md",
+            &["archive/".to_string()]
+        ));
+        assert!(is_path_excluded(
+            "private/secret.md",
+            &["".to_string(), "/".to_string()]
+        ));
+    }
+
+    #[test]
+    fn test_matches_path_prefix() {
+        assert!(matches_path_prefix("plans/a.md", None));
+        assert!(matches_path_prefix("plans/a.md", Some("")));
+        assert!(matches_path_prefix("plans/a.md", Some("plans/")));
+        assert!(matches_path_prefix("plans/a.md", Some("plans")));
+        assert!(matches_path_prefix("plans/a.md", Some("/plans/")));
+        assert!(matches_path_prefix("plans/a.md", Some("plans/a.md")));
+        assert!(!matches_path_prefix("plans-old/a.md", Some("plans")));
+        assert!(!matches_path_prefix("plans-old/a.md", Some("plans/")));
+        assert!(!matches_path_prefix("projects/plans/a.md", Some("plans/")));
     }
 
     #[test]

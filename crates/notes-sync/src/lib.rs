@@ -59,6 +59,15 @@ pub struct UpdateFrontmatterParams {
 pub struct SearchParams {
     /// The search query - what information are you looking for? Supports wiki-links: [[Note]] searches using that note's content. Multiple notes: [[TypeScript]] [[Projects]] finds notes similar to BOTH. Mixed: 'type safety in [[TypeScript]]' combines note content with text. Wiki-links enable graph boosting (connected notes rank higher).
     pub query: String,
+    /// Maximum number of results (default 10, max 50).
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Opt-in vault folders to include despite default exclusions (`archive/`, `private/`), e.g. `["archive/"]` or `["private/"]`.
+    #[serde(default)]
+    pub include_folders: Vec<String>,
+    /// Optional vault-relative path prefix filter, e.g. `"plans/"`.
+    #[serde(default)]
+    pub path_prefix: Option<String>,
     /// Show detailed score breakdown (semantic, graph proximity, boost calculation). Useful for understanding how results are ranked.
     #[serde(default)]
     pub debug: bool,
@@ -77,9 +86,15 @@ pub struct RecommendParams {
     /// Notes to leave out of the results: relative paths or note names (e.g. notes already open).
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// Already-expanded section addresses on partially-mounted notes to exclude, e.g. `["plans/big.md#1.1", "plans/big.md#preamble"]`.
+    #[serde(default)]
+    pub exclude_sections: Vec<String>,
     /// Maximum number of results (default 5, max 20).
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Opt-in vault folders to include despite default exclusions (`archive/`, `private/`).
+    #[serde(default)]
+    pub include_folders: Vec<String>,
 }
 
 /// Parameters for the ReadNote tool
@@ -359,7 +374,7 @@ impl MemoryServer {
     }
 
     #[tool(
-        description = "Search for relevant notes using semantic similarity. Encodes the query and compares it against all note embeddings. Returns similarity-ordered list of potentially relevant notes. Supports note references via wiki-links: [[Note Name]]"
+        description = "Search for relevant notes using semantic similarity. Encodes the query and compares it against note embeddings. Excludes archive/ and private/ by default unless opted in via include_folders. Supports note references via wiki-links: [[Note Name]]"
     )]
     async fn search(&self, params: Parameters<SearchParams>) -> Result<CallToolResult, ErrorData> {
         let graph = self.graph().read().await;
@@ -367,14 +382,13 @@ impl MemoryServer {
             &self.config().vault_path,
             &graph,
             self.embeddings(),
-            &params.0.query,
-            params.0.debug,
+            &params.0,
         )
         .await
     }
 
     #[tool(
-        description = "Recommend related notes for an agent's current focus. Combines semantic similarity to the query and seed notes with Personalized PageRank proximity to the seeds (score = semantic + 0.3 × graph). Returns JSON structured content {query, seeds, results: [{path, name, score, semantic, graph}]}; seeds and excluded notes are never returned."
+        description = "Recommend related notes for an agent's current focus. Combines semantic similarity to the query and seed notes with Personalized PageRank proximity to the seeds (score = semantic + 0.3 × graph). Returns JSON structured content {query, seeds, results: [{path, name, score, semantic, graph}]}; seeds, excluded notes, and archive/ + private/ (unless opted in via include_folders) are never returned."
     )]
     async fn recommend(
         &self,
@@ -385,10 +399,7 @@ impl MemoryServer {
             &self.config().vault_path,
             &graph,
             self.embeddings(),
-            &params.0.query,
-            &params.0.seeds,
-            &params.0.exclude,
-            params.0.limit,
+            &params.0,
         )
         .await
     }
@@ -929,6 +940,76 @@ mod tests {
             err.to_string().contains("bogus_field"),
             "error should name the offending field, got: {}",
             err
+        );
+    }
+
+    #[test]
+    fn test_search_params_forward_compat_and_deny_unknown_fields() {
+        let legacy: super::SearchParams =
+            serde_json::from_value(serde_json::json!({ "query": "rust" })).unwrap();
+        assert_eq!(legacy.query, "rust");
+        assert_eq!(legacy.limit, None);
+        assert!(legacy.include_folders.is_empty());
+        assert_eq!(legacy.path_prefix, None);
+        assert!(!legacy.debug);
+
+        let full: super::SearchParams = serde_json::from_value(serde_json::json!({
+            "query": "rust",
+            "limit": 20,
+            "include_folders": ["archive/", "private/"],
+            "path_prefix": "plans/",
+            "debug": true,
+        }))
+        .unwrap();
+        assert_eq!(full.limit, Some(20));
+        assert_eq!(full.include_folders, vec!["archive/", "private/"]);
+        assert_eq!(full.path_prefix.as_deref(), Some("plans/"));
+        assert!(full.debug);
+
+        let unknown: Result<super::SearchParams, _> = serde_json::from_value(serde_json::json!({
+            "query": "rust",
+            "unknown_field": true,
+        }));
+        assert!(
+            unknown.unwrap_err().to_string().contains("unknown_field"),
+            "SearchParams must keep deny_unknown_fields"
+        );
+    }
+
+    #[test]
+    fn test_recommend_params_forward_compat_and_deny_unknown_fields() {
+        let legacy: super::RecommendParams = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(legacy.query, "");
+        assert!(legacy.seeds.is_empty());
+        assert!(legacy.exclude.is_empty());
+        assert!(legacy.exclude_sections.is_empty());
+        assert_eq!(legacy.limit, None);
+        assert!(legacy.include_folders.is_empty());
+
+        let wave2: super::RecommendParams = serde_json::from_value(serde_json::json!({
+            "query": "ppr tuning",
+            "seeds": ["plans/search.md#2.1"],
+            "exclude": ["knowledge/Full.md"],
+            "exclude_sections": ["plans/big.md#1.1", "plans/big.md#preamble"],
+            "limit": 8,
+            "include_folders": ["archive/"],
+        }))
+        .unwrap();
+        assert_eq!(
+            wave2.exclude_sections,
+            vec!["plans/big.md#1.1", "plans/big.md#preamble"]
+        );
+        assert_eq!(wave2.include_folders, vec!["archive/"]);
+        assert_eq!(wave2.limit, Some(8));
+
+        let unknown: Result<super::RecommendParams, _> =
+            serde_json::from_value(serde_json::json!({
+                "query": "ppr",
+                "bogus_param": 1,
+            }));
+        assert!(
+            unknown.unwrap_err().to_string().contains("bogus_param"),
+            "RecommendParams must keep deny_unknown_fields"
         );
     }
 }
