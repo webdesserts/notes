@@ -313,4 +313,51 @@ mod tests {
 
         assert!(text.contains("Note: Note A"));
     }
+
+    #[tokio::test]
+    async fn test_get_note_info_filters_private_links() {
+        let temp_dir = TempDir::new().unwrap();
+        let vault_path = temp_dir.path();
+        fs::create_dir_all(vault_path.join("knowledge"))
+            .await
+            .unwrap();
+        fs::create_dir_all(vault_path.join("private"))
+            .await
+            .unwrap();
+        fs::create_dir_all(vault_path.join("personal"))
+            .await
+            .unwrap();
+
+        fs::write(
+            vault_path.join("knowledge/Target.md"),
+            "Links to [[Secret]] and [[PersonalNote]]",
+        )
+        .await
+        .unwrap();
+        fs::write(vault_path.join("private/Secret.md"), "Refs [[Target]]")
+            .await
+            .unwrap();
+        fs::write(
+            vault_path.join("personal/PersonalNote.md"),
+            "Refs [[Target]]",
+        )
+        .await
+        .unwrap();
+
+        let mut graph = GraphIndex::new();
+        graph.initialize(vault_path).await.unwrap();
+
+        let result = execute(vault_path, "test-vault", &graph, "Target")
+            .await
+            .expect("should succeed");
+        let text = result.content[0]
+            .raw
+            .as_text()
+            .expect("Expected text")
+            .text
+            .clone();
+
+        assert!(text.contains("memory:personal/PersonalNote"), "{text}");
+        assert!(!text.contains("private/Secret"), "{text}");
+    }
 }

@@ -7,22 +7,34 @@ use tokio::fs;
 use crate::graph::GraphIndex;
 use crate::storage::{Storage, StorageError};
 
+/// Whether a vault-relative path lies under `private/`.
+pub(crate) fn is_private_path(path: &str) -> bool {
+    path.trim_start_matches('/').starts_with("private/")
+}
+
 /// Resolve forward links from the graph index to memory URIs.
 ///
 /// Takes a path with `.md` extension and returns a list of `memory:` URIs
-/// for all notes this note links to.
+/// for all notes this note links to, filtering out `private/` notes.
 pub fn resolve_forward_links(graph: &GraphIndex, path_with_ext: &str) -> Vec<String> {
     graph
         .get_forward_links(path_with_ext)
         .map(|links| {
             links
                 .iter()
-                .map(|link| {
+                .filter_map(|link| {
                     let path = graph
                         .get_path(link)
-                        .map(|p| p.to_string_lossy().replace(".md", ""))
+                        .map(|p| {
+                            let s = p.to_string_lossy();
+                            s.strip_suffix(".md").unwrap_or(&s).to_string()
+                        })
                         .unwrap_or_else(|| link.clone());
-                    format!("memory:{}", path)
+                    if is_private_path(&path) {
+                        None
+                    } else {
+                        Some(format!("memory:{}", path))
+                    }
                 })
                 .collect()
         })
@@ -32,13 +44,14 @@ pub fn resolve_forward_links(graph: &GraphIndex, path_with_ext: &str) -> Vec<Str
 /// Resolve backlinks from the graph index to memory URIs.
 ///
 /// Takes a note name and returns a list of `memory:` URIs for all notes
-/// that link to this note.
+/// that link to this note, filtering out `private/` notes.
 pub fn resolve_backlinks(graph: &GraphIndex, note_name: &str) -> Vec<String> {
     graph
         .get_backlinks(note_name)
         .map(|links| {
             links
                 .iter()
+                .filter(|path| !is_private_path(path))
                 .map(|path| {
                     let path_without_ext = path.strip_suffix(".md").unwrap_or(path);
                     format!("memory:{}", path_without_ext)

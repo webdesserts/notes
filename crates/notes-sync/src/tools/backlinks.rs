@@ -125,4 +125,28 @@ mod tests {
         let graph = RwLock::new(GraphIndex::new());
         assert!(execute(&storage, &graph, "Nope").await.is_err());
     }
+
+    #[tokio::test]
+    async fn test_backlinks_filters_private_notes() {
+        let temp = TempDir::new().unwrap();
+        let storage = FileStorage::new(temp.path().to_path_buf());
+        let graph = RwLock::new(GraphIndex::new());
+        add(
+            &temp,
+            &graph,
+            "knowledge/Target.md",
+            "Links to [[Other]] and [[Secret]]",
+        )
+        .await;
+        add(&temp, &graph, "Other.md", "Plain").await;
+        add(&temp, &graph, "private/Secret.md", "See [[Target]]").await;
+        add(&temp, &graph, "personal/Public.md", "See [[Target]]").await;
+
+        let out = text(&execute(&storage, &graph, "Target").await.expect("ok"));
+        assert!(out.contains("## Backlinks (1)"), "{out}");
+        assert!(out.contains("- memory:personal/Public"), "{out}");
+        assert!(!out.contains("private/Secret"), "{out}");
+        assert!(out.contains("## Outgoing links (1)"), "{out}");
+        assert!(out.contains("- memory:Other"), "{out}");
+    }
 }
