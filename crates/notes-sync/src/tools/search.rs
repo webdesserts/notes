@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use tokio::fs;
 
+use super::common::normalize_vault_path;
 use crate::embeddings::EmbeddingManager;
 use crate::graph::GraphIndex;
 use crate::graph::pagerank::{personalized_pagerank, resolve_note_ref};
@@ -35,30 +36,30 @@ const GRAPH_CANDIDATES: usize = 20;
 /// (`archive/`) and private notes (`private/`). `personal/` stays searchable by default.
 const DEFAULT_EXCLUDED_PREFIXES: [&str; 2] = ["archive/", "private/"];
 
-/// Normalize a folder prefix for opt-in matching (trims whitespace and slashes,
-/// appends a single trailing `/`). Returns `None` for empty/root inputs so an
-/// empty string cannot bypass default exclusions.
+/// Normalize a folder prefix for opt-in matching (using shared vault-path
+/// normalization, ASCII-lowercased, with a single trailing `/`). Returns `None`
+/// for empty/root inputs so an empty string cannot bypass default exclusions.
 fn normalize_folder_prefix(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_matches('/');
-    if trimmed.is_empty() {
+    let normalized = normalize_vault_path(raw);
+    if normalized.is_empty() {
         return None;
     }
-    Some(format!("{trimmed}/"))
+    Some(format!("{}/", normalized.to_ascii_lowercase()))
 }
 
 /// Whether `path` (vault-relative) is excluded given `include_folders` opt-ins.
 fn is_path_excluded(path: &str, include_folders: &[String]) -> bool {
-    let path = path.trim_start_matches('/');
+    let normalized = normalize_vault_path(path).to_ascii_lowercase();
     let default_excluded = DEFAULT_EXCLUDED_PREFIXES
         .iter()
-        .any(|prefix| path.starts_with(prefix));
+        .any(|prefix| normalized.starts_with(prefix));
     if !default_excluded {
         return false;
     }
     !include_folders
         .iter()
         .filter_map(|folder| normalize_folder_prefix(folder))
-        .any(|prefix| path.starts_with(&prefix))
+        .any(|prefix| normalized.starts_with(&prefix))
 }
 
 /// Whether `path` (vault-relative) matches an optional `path_prefix` filter.
@@ -66,19 +67,15 @@ fn matches_path_prefix(path: &str, path_prefix: Option<&str>) -> bool {
     let Some(raw) = path_prefix else {
         return true;
     };
-    let trimmed = raw.trim().trim_start_matches('/');
-    if trimmed.is_empty() {
+    let prefix = normalize_vault_path(raw).to_ascii_lowercase();
+    if prefix.is_empty() {
         return true;
     }
-    let path = path.trim_start_matches('/');
-    if trimmed.ends_with('/') {
-        path.starts_with(trimmed)
-    } else {
-        path == trimmed
-            || path
-                .strip_prefix(trimmed)
-                .is_some_and(|rest| rest.starts_with('/'))
-    }
+    let path = normalize_vault_path(path).to_ascii_lowercase();
+    path == prefix
+        || path
+            .strip_prefix(&prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 const DEFAULT_RECOMMEND_LIMIT: usize = 5;
@@ -137,7 +134,15 @@ pub async fn execute(
     );
 
     let (note_refs, remaining_text) = parse_query(&params.query);
-    let context = prepare(vault_path, graph, embeddings, &note_refs, &remaining_text).await?;
+    let context = prepare(
+        vault_path,
+        graph,
+        embeddings,
+        &note_refs,
+        &remaining_text,
+        &params.include_folders,
+    )
+    .await?;
 
     if context.note_embeddings.is_empty() {
         return Ok(CallToolResult::success(vec![Content::text(
@@ -242,6 +247,7 @@ pub async fn recommend(
         .unwrap_or(DEFAULT_RECOMMEND_LIMIT)
         .clamp(1, MAX_RECOMMEND_LIMIT);
 
+    // `params.exclude_sections` is intentionally a forward-compat no-op in N0 until Wave 1 N4b.
     tracing::info!(
         query_len = remaining_text.len(),
         seeds = note_refs.len(),
@@ -251,7 +257,15 @@ pub async fn recommend(
         "Starting recommend"
     );
 
-    let context = prepare(vault_path, graph, embeddings, &note_refs, &remaining_text).await?;
+    let context = prepare(
+        vault_path,
+        graph,
+        embeddings,
+        &note_refs,
+        &remaining_text,
+        &params.include_folders,
+    )
+    .await?;
 
     let mut excluded: HashSet<String> = context.seed_paths.iter().cloned().collect();
     for note_ref in &params.exclude {
@@ -296,6 +310,7 @@ fn rank_recommendations(
     include_folders: &[String],
     limit: usize,
 ) -> Vec<Recommendation> {
+    let limit = limit.clamp(1, MAX_RECOMMEND_LIMIT);
     let semantic_by_path: HashMap<&str, f32> = semantic
         .iter()
         .map(|(path, score)| (path.as_str(), *score))
@@ -347,6 +362,23 @@ fn rank_recommendations(
     results
 }
 
+/// Resolve seed references while filtering out default-excluded folders unless opted in.
+fn resolve_seed_paths(
+    graph: &GraphIndex,
+    note_refs: &[String],
+    include_folders: &[String],
+) -> Vec<String> {
+    let mut seed_paths: Vec<String> = Vec::new();
+    for note_ref in note_refs {
+        for path in resolve_note_ref(graph, note_ref) {
+            if !is_path_excluded(&path, include_folders) && !seed_paths.contains(&path) {
+                seed_paths.push(path);
+            }
+        }
+    }
+    seed_paths
+}
+
 /// Resolve seeds, embed the vault and the query, and run PageRank once.
 async fn prepare(
     vault_path: &Path,
@@ -354,15 +386,9 @@ async fn prepare(
     embeddings: &EmbeddingManager,
     note_refs: &[String],
     remaining_text: &str,
+    include_folders: &[String],
 ) -> Result<QueryContext, ErrorData> {
-    let mut seed_paths: Vec<String> = Vec::new();
-    for note_ref in note_refs {
-        for path in resolve_note_ref(graph, note_ref) {
-            if !seed_paths.contains(&path) {
-                seed_paths.push(path);
-            }
-        }
-    }
+    let seed_paths = resolve_seed_paths(graph, note_refs, include_folders);
 
     let notes = get_all_notes(vault_path, graph).await;
 
@@ -826,14 +852,20 @@ mod tests {
     #[test]
     fn test_is_path_excluded() {
         assert!(is_path_excluded("archive/old.md", &[]));
+        assert!(is_path_excluded("Archive/old.md", &[]));
         assert!(is_path_excluded("archive/journal/2025.md", &[]));
         assert!(is_path_excluded("private/secret.md", &[]));
+        assert!(is_path_excluded("Private/secret.md", &[]));
+        assert!(is_path_excluded("./private/secret.md", &[]));
+        assert!(is_path_excluded("private\\secret.md", &[]));
         assert!(!is_path_excluded("personal/notes/2025.md", &[]));
         assert!(!is_path_excluded("projects/archive.md", &[]));
         assert!(!is_path_excluded("knowledge/private/x.md", &[]));
         assert!(!is_path_excluded("archived.md", &[]));
+        assert!(!is_path_excluded("archive-notes/foo.md", &[]));
+        assert!(!is_path_excluded("private-key.md", &[]));
 
-        // Opt-in normalization & empty-string guard
+        // Opt-in normalization & empty/root guards
         assert!(!is_path_excluded(
             "archive/old.md",
             &["archive".to_string()]
@@ -842,13 +874,30 @@ mod tests {
             "archive/old.md",
             &["/archive/".to_string()]
         ));
+        assert!(!is_path_excluded(
+            "archive/old.md",
+            &["./archive".to_string()]
+        ));
+        assert!(!is_path_excluded(
+            "archive/old.md",
+            &["Archive/".to_string()]
+        ));
+        assert!(!is_path_excluded(
+            "Archive/old.md",
+            &["archive\\".to_string()]
+        ));
         assert!(is_path_excluded(
             "private/secret.md",
             &["archive/".to_string()]
         ));
         assert!(is_path_excluded(
             "private/secret.md",
-            &["".to_string(), "/".to_string()]
+            &[
+                "".to_string(),
+                "/".to_string(),
+                ".".to_string(),
+                "./".to_string()
+            ]
         ));
     }
 
@@ -856,13 +905,62 @@ mod tests {
     fn test_matches_path_prefix() {
         assert!(matches_path_prefix("plans/a.md", None));
         assert!(matches_path_prefix("plans/a.md", Some("")));
+        assert!(matches_path_prefix("plans/a.md", Some("/")));
+        assert!(matches_path_prefix("plans/a.md", Some(".")));
+        assert!(matches_path_prefix("plans/a.md", Some("./")));
         assert!(matches_path_prefix("plans/a.md", Some("plans/")));
         assert!(matches_path_prefix("plans/a.md", Some("plans")));
         assert!(matches_path_prefix("plans/a.md", Some("/plans/")));
+        assert!(matches_path_prefix("plans/a.md", Some("./plans/")));
+        assert!(matches_path_prefix("plans/a.md", Some("plans\\")));
+        assert!(matches_path_prefix("plans/a.md", Some("plans//")));
+        assert!(matches_path_prefix("plans/a.md", Some("Plans/")));
+        assert!(matches_path_prefix("Plans/a.md", Some("plans/")));
         assert!(matches_path_prefix("plans/a.md", Some("plans/a.md")));
         assert!(!matches_path_prefix("plans-old/a.md", Some("plans")));
         assert!(!matches_path_prefix("plans-old/a.md", Some("plans/")));
         assert!(!matches_path_prefix("projects/plans/a.md", Some("plans/")));
+    }
+
+    #[tokio::test]
+    async fn test_prepare_filters_excluded_folder_seeds_unless_opted_in() {
+        let vault = tempfile::tempdir().unwrap();
+        let manager = EmbeddingManager::new(vault.path());
+        manager.initialize().await.unwrap();
+
+        let mut graph = GraphIndex::new();
+        graph.update_note(
+            "Index",
+            std::path::PathBuf::from("knowledge/Index.md"),
+            HashSet::new(),
+        );
+        graph.update_note(
+            "Index",
+            std::path::PathBuf::from("private/Index.md"),
+            HashSet::new(),
+        );
+
+        let refs = vec!["Index".to_string()];
+
+        let default_ctx = prepare(vault.path(), &graph, &manager, &refs, "", &[])
+            .await
+            .unwrap();
+        assert_eq!(default_ctx.seed_paths, vec!["knowledge/Index.md"]);
+
+        let opted_in_ctx = prepare(
+            vault.path(),
+            &graph,
+            &manager,
+            &refs,
+            "",
+            &["private/".to_string()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            opted_in_ctx.seed_paths,
+            vec!["knowledge/Index.md", "private/Index.md"]
+        );
     }
 
     #[test]

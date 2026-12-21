@@ -1012,4 +1012,54 @@ mod tests {
             "RecommendParams must keep deny_unknown_fields"
         );
     }
+
+    #[test]
+    fn test_search_and_recommend_schemas_expose_optional_fields_and_deny_additional() {
+        let search_schema = serde_json::to_value(schemars::schema_for!(super::SearchParams))
+            .expect("SearchParams schema should serialize");
+        assert_eq!(search_schema["additionalProperties"], false);
+        let search_props = search_schema["properties"]
+            .as_object()
+            .expect("SearchParams schema should have properties");
+        for field in ["query", "limit", "include_folders", "path_prefix", "debug"] {
+            assert!(
+                search_props.contains_key(field),
+                "SearchParams schema missing property `{field}`"
+            );
+        }
+        let search_required: Vec<&str> = search_schema["required"]
+            .as_array()
+            .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default();
+        assert_eq!(search_required, vec!["query"]);
+
+        let recommend_schema = serde_json::to_value(schemars::schema_for!(super::RecommendParams))
+            .expect("RecommendParams schema should serialize");
+        assert_eq!(recommend_schema["additionalProperties"], false);
+        let recommend_props = recommend_schema["properties"]
+            .as_object()
+            .expect("RecommendParams schema should have properties");
+        for field in [
+            "query",
+            "seeds",
+            "exclude",
+            "exclude_sections",
+            "limit",
+            "include_folders",
+        ] {
+            assert!(
+                recommend_props.contains_key(field),
+                "RecommendParams schema missing property `{field}`"
+            );
+        }
+        let recommend_required: Vec<&str> = recommend_schema
+            .get("required")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default();
+        assert!(
+            recommend_required.is_empty(),
+            "all RecommendParams fields should be optional, got: {recommend_required:?}"
+        );
+    }
 }

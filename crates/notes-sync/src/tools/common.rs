@@ -7,9 +7,25 @@ use tokio::fs;
 use crate::graph::GraphIndex;
 use crate::storage::{Storage, StorageError};
 
-/// Whether a vault-relative path lies under `private/`.
+/// Normalize a vault-relative path or folder prefix for consistent matching:
+/// replaces `\` with `/`, trims whitespace, strips repeated leading `/` and
+/// `./` segments, collapses redundant `/` and trailing `/`, and treats empty
+/// or `.` as empty.
+pub(crate) fn normalize_vault_path(raw: &str) -> String {
+    let replaced = raw.trim().replace('\\', "/");
+    replaced
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .skip_while(|&segment| segment == ".")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Whether a vault-relative path lies under `private/` (ASCII-case-insensitive).
 pub(crate) fn is_private_path(path: &str) -> bool {
-    path.trim_start_matches('/').starts_with("private/")
+    normalize_vault_path(path)
+        .to_ascii_lowercase()
+        .starts_with("private/")
 }
 
 /// Resolve forward links from the graph index to memory URIs.
@@ -23,18 +39,19 @@ pub fn resolve_forward_links(graph: &GraphIndex, path_with_ext: &str) -> Vec<Str
             links
                 .iter()
                 .filter_map(|link| {
-                    let path = graph
-                        .get_path(link)
-                        .map(|p| {
-                            let s = p.to_string_lossy();
-                            s.strip_suffix(".md").unwrap_or(&s).to_string()
-                        })
-                        .unwrap_or_else(|| link.clone());
-                    if is_private_path(&path) {
-                        None
-                    } else {
-                        Some(format!("memory:{}", path))
-                    }
+                    let resolved = match graph.get_paths_for_name(link) {
+                        Some(paths) => {
+                            let path = paths.iter().filter(|p| !is_private_path(p)).min()?;
+                            path.strip_suffix(".md").unwrap_or(path).to_string()
+                        }
+                        None => {
+                            if is_private_path(link) {
+                                return None;
+                            }
+                            link.clone()
+                        }
+                    };
+                    Some(format!("memory:{resolved}"))
                 })
                 .collect()
         })
@@ -280,5 +297,51 @@ mod tests {
 
         assert_eq!(uri, "b/note");
         assert!(exists);
+    }
+
+    #[test]
+    fn test_is_private_path_normalization_and_case() {
+        assert!(is_private_path("private/secret.md"));
+        assert!(is_private_path("Private/secret.md"));
+        assert!(is_private_path("./private/secret.md"));
+        assert!(is_private_path("private\\secret.md"));
+        assert!(is_private_path(" /./PRIVATE//nested/secret.md "));
+        assert!(!is_private_path("private-key.md"));
+        assert!(!is_private_path("knowledge/private/notes.md"));
+        assert!(!is_private_path("private"));
+        assert!(!is_private_path(""));
+        assert!(!is_private_path("."));
+    }
+
+    #[test]
+    fn test_resolve_forward_links_prefers_deterministic_non_private_path() {
+        let mut graph = GraphIndex::new();
+        graph.update_note("Shared", PathBuf::from("private/Shared.md"), HashSet::new());
+        graph.update_note(
+            "Shared",
+            PathBuf::from("knowledge/Shared.md"),
+            HashSet::new(),
+        );
+        graph.update_note(
+            "OnlyPrivate",
+            PathBuf::from("private/OnlyPrivate.md"),
+            HashSet::new(),
+        );
+        let forward: HashSet<String> = [
+            "Shared".to_string(),
+            "OnlyPrivate".to_string(),
+            "private/Unresolved".to_string(),
+            "UnresolvedPublic".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        graph.update_note("Source", PathBuf::from("knowledge/Source.md"), forward);
+
+        let mut resolved = resolve_forward_links(&graph, "knowledge/Source.md");
+        resolved.sort();
+        assert_eq!(
+            resolved,
+            vec!["memory:UnresolvedPublic", "memory:knowledge/Shared"]
+        );
     }
 }

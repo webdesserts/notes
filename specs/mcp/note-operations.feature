@@ -62,6 +62,7 @@ Feature: Note operations
 
   Scenario: Backlinks and note info do not leak private/ notes
     Given knowledge/Target.md is linked from both private/Secret.md and personal/Public.md
+    And knowledge/Target.md links to both private/Hidden.md and personal/Visible.md
     When the agent queries backlinks or get_note_info for "Target"
-    Then personal/Public is included
-    And private/Secret is omitted
+    Then incoming backlinks include personal/Public and omit private/Secret
+    And outgoing links include personal/Visible and omit private/Hidden
