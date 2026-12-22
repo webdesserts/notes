@@ -16,6 +16,7 @@ use crate::index::fts::{
     FTS_COLUMN_WEIGHTS, FtsQueryMode, build_fts_query, matched_query_terms,
     normalize_bm25_saturating,
 };
+use crate::tools::common::normalize_vault_path;
 
 /// Current SQLite index schema version (v2: section-level chunks + section_links).
 pub const INDEX_SCHEMA_VERSION: u32 = 2;
@@ -31,6 +32,9 @@ pub const DEFAULT_STALE_GEN_GRACE: Duration = Duration::from_secs(300);
 
 /// Pointer file inside `<index_dir>` naming the active generation SQLite file.
 const CURRENT_POINTER_FILE: &str = "current";
+
+/// Default SQLite `busy_timeout` in milliseconds.
+const DEFAULT_SQLITE_BUSY_TIMEOUT_MS: u32 = 5000;
 
 /// Exclusive advisory lock file coordinating generation swaps and cleanup.
 const INDEX_LOCK_FILE: &str = "index.lock";
@@ -64,9 +68,6 @@ pub enum IndexError {
 
     #[error("invalid index metadata: {reason}")]
     InvalidMeta { reason: String },
-
-    #[error("corrupt or unreadable current generation pointer at {path}: {reason}")]
-    InvalidPointer { path: PathBuf, reason: String },
 }
 
 /// Metadata identity stored in the `meta` table of each generation DB.
@@ -324,6 +325,20 @@ impl IndexStore {
         expected_meta: &IndexMeta,
         stale_gen_grace: Duration,
     ) -> Result<Self, IndexError> {
+        Self::open_with_grace_and_timeout(
+            index_dir,
+            expected_meta,
+            stale_gen_grace,
+            DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
+        )
+    }
+
+    fn open_with_grace_and_timeout(
+        index_dir: &Path,
+        expected_meta: &IndexMeta,
+        stale_gen_grace: Duration,
+        busy_timeout_ms: u32,
+    ) -> Result<Self, IndexError> {
         if expected_meta.dim == 0 {
             return Err(IndexError::InvalidMeta {
                 reason: "embedding dim must be > 0".to_string(),
@@ -340,17 +355,33 @@ impl IndexStore {
             let db_path = index_dir.join(&filename);
             if db_path.is_file() {
                 set_private_file_perms(&db_path)?;
-                if let Ok(conn) = open_sqlite_connection(&db_path)
-                    && let Ok(Some(existing_meta)) = read_meta(&conn)
-                    && existing_meta.is_compatible_with(expected_meta)
-                {
-                    let _ = cleanup_stale_generations_locked(index_dir, gen_num, stale_gen_grace);
-                    return Ok(Self {
-                        index_dir: index_dir.to_path_buf(),
-                        db_path,
-                        meta: existing_meta,
-                        conn,
-                    });
+                match open_sqlite_connection_with_timeout(&db_path, busy_timeout_ms) {
+                    Ok(conn) => match read_meta(&conn) {
+                        Ok(Some(existing_meta)) if existing_meta.is_compatible_with(expected_meta) => {
+                            let _ = cleanup_stale_generations_locked(
+                                index_dir,
+                                gen_num,
+                                stale_gen_grace,
+                            );
+                            return Ok(Self {
+                                index_dir: index_dir.to_path_buf(),
+                                db_path,
+                                meta: existing_meta,
+                                conn,
+                            });
+                        }
+                        Ok(Some(_)) | Ok(None) | Err(IndexError::InvalidMeta { .. }) => {
+                            // Incompatible, missing, or invalid metadata: rebuild a new generation.
+                        }
+                        Err(err) if is_sqlite_corruption(&err) => {
+                            // Genuine SQLite corruption: rebuild a new generation.
+                        }
+                        Err(err) => return Err(err),
+                    },
+                    Err(err) if is_sqlite_corruption(&err) => {
+                        // Genuine SQLite corruption on open: rebuild a new generation.
+                    }
+                    Err(err) => return Err(err),
                 }
             }
             next_gen = next_gen.max(gen_num.saturating_add(1));
@@ -676,6 +707,14 @@ impl IndexStore {
             return Ok(Vec::new());
         };
 
+        let normalized_excluded: Vec<String> = excluded_prefixes
+            .iter()
+            .filter_map(|p| normalize_folder_prefix(p))
+            .collect();
+        let normalized_prefix: Option<String> = path_prefix
+            .map(|p| normalize_vault_path(p).to_ascii_lowercase())
+            .filter(|p| !p.is_empty());
+
         let [w_title, w_tags, w_aliases, w_section, w_body] = FTS_COLUMN_WEIGHTS;
         let sql = format!(
             "SELECT c.chunk_id, c.note_path, n.title, n.folder, n.tags, n.aliases, \
@@ -686,13 +725,16 @@ impl IndexStore {
              JOIN chunks c ON c.chunk_id = chunks_fts.rowid \
              JOIN notes n ON n.path = c.note_path \
              WHERE chunks_fts MATCH ?1 \
-             ORDER BY score ASC"
+             ORDER BY score ASC, c.note_path ASC, c.chunk_idx ASC"
         );
 
-        let mut stmt = self.conn.prepare(&sql).map_err(|source| IndexError::Sqlite {
-            context: "prepare search_fts",
-            source,
-        })?;
+        let mut stmt = self
+            .conn
+            .prepare_cached(&sql)
+            .map_err(|source| IndexError::Sqlite {
+                context: "prepare search_fts",
+                source,
+            })?;
 
         let mut rows = stmt
             .query(params![sanitized.match_expr])
@@ -711,11 +753,15 @@ impl IndexStore {
                 source,
             })?;
 
-            if excluded_prefixes.iter().any(|p| note_path.starts_with(p)) {
+            let normalized_path = normalize_vault_path(&note_path).to_ascii_lowercase();
+            if normalized_excluded
+                .iter()
+                .any(|prefix| normalized_path.starts_with(prefix))
+            {
                 continue;
             }
-            if let Some(prefix) = path_prefix
-                && !note_path.starts_with(prefix)
+            if let Some(prefix) = normalized_prefix.as_deref()
+                && !path_matches_normalized_prefix(&normalized_path, prefix)
             {
                 continue;
             }
@@ -856,6 +902,26 @@ impl IndexStore {
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
 
         let _lock = IndexFileLock::acquire_exclusive(&self.index_dir)?;
+        if !staging.db_path.is_file() {
+            return Err(IndexError::Io {
+                context: "verify staging generation db exists before commit",
+                path: staging.db_path,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "staging generation database file is missing",
+                ),
+            });
+        }
+        if let Some((current_gen, _)) = read_current_pointer(&self.index_dir)?
+            && current_gen >= staging.generation
+        {
+            return Err(IndexError::InvalidMeta {
+                reason: format!(
+                    "cannot commit generation {}: current pointer is already at generation {}",
+                    staging.generation, current_gen
+                ),
+            });
+        }
         let filename = generation_filename(staging.generation);
         write_current_pointer_atomic(&self.index_dir, &filename)?;
 
@@ -928,7 +994,16 @@ pub fn encode_f16_normalized(vec: &[f32]) -> Result<Vec<u8>, IndexError> {
 
 /// Deserialize packed little-endian `f16` bytes back into `f32` values.
 pub fn decode_f16_to_f32(blob: &[u8], expected_dim: usize) -> Result<Vec<f32>, IndexError> {
-    let expected_bytes = expected_dim * 2;
+    if expected_dim == 0 {
+        return Err(IndexError::InvalidVector {
+            reason: "expected embedding dim must be > 0".to_string(),
+        });
+    }
+    let expected_bytes = expected_dim
+        .checked_mul(2)
+        .ok_or_else(|| IndexError::InvalidVector {
+            reason: format!("embedding dim {expected_dim} overflows byte length"),
+        })?;
     if blob.len() != expected_bytes {
         return Err(IndexError::InvalidVector {
             reason: format!(
@@ -941,7 +1016,13 @@ pub fn decode_f16_to_f32(blob: &[u8], expected_dim: usize) -> Result<Vec<f32>, I
     }
     let mut out = Vec::with_capacity(expected_dim);
     for &chunk in blob.as_chunks::<2>().0 {
-        out.push(f16::from_le_bytes(chunk).to_f32());
+        let val = f16::from_le_bytes(chunk).to_f32();
+        if !val.is_finite() {
+            return Err(IndexError::InvalidVector {
+                reason: "decoded f16 embedding contains non-finite value".to_string(),
+            });
+        }
+        out.push(val);
     }
     Ok(out)
 }
@@ -978,12 +1059,21 @@ pub fn archive_legacy_json_cache(
         let stem = filename.strip_suffix(".json").unwrap_or(filename);
         let target = unique_backup_target(backups_dir, stem, "json", ts);
 
-        fs::rename(&src, &target).map_err(|source| IndexError::Io {
-            context: "archive legacy JSON embedding cache via rename",
-            path: src,
-            source,
-        })?;
-        set_private_file_perms(&target)?;
+        match fs::rename(&src, &target) {
+            Ok(()) => {
+                set_private_file_perms(&target)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+                copy_archive_cross_device(&src, backups_dir, &target)?;
+            }
+            Err(source) => {
+                return Err(IndexError::Io {
+                    context: "archive legacy JSON embedding cache via rename",
+                    path: src,
+                    source,
+                });
+            }
+        }
         archived.push(target);
     }
 
@@ -994,6 +1084,73 @@ pub fn archive_legacy_json_cache(
 // Internal helpers
 // ---------------------------------------------------------------------------
 
+fn copy_archive_cross_device(
+    src: &Path,
+    backups_dir: &Path,
+    target: &Path,
+) -> Result<(), IndexError> {
+    let mut reader = File::open(src).map_err(|source| IndexError::Io {
+        context: "open legacy JSON cache for cross-device archive",
+        path: src.to_path_buf(),
+        source,
+    })?;
+    let mut tmp = NamedTempFile::new_in(backups_dir).map_err(|source| IndexError::Io {
+        context: "create temp file for cross-device archive",
+        path: backups_dir.to_path_buf(),
+        source,
+    })?;
+    set_private_file_perms(tmp.path())?;
+    std::io::copy(&mut reader, &mut tmp).map_err(|source| IndexError::Io {
+        context: "copy legacy JSON cache into backup temp file",
+        path: tmp.path().to_path_buf(),
+        source,
+    })?;
+    tmp.as_file().sync_all().map_err(|source| IndexError::Io {
+        context: "fsync cross-device backup temp file",
+        path: tmp.path().to_path_buf(),
+        source,
+    })?;
+    tmp.persist(target).map_err(|e| IndexError::Io {
+        context: "persist cross-device backup file",
+        path: target.to_path_buf(),
+        source: e.error,
+    })?;
+    fs::remove_file(src).map_err(|source| IndexError::Io {
+        context: "remove legacy JSON cache after cross-device backup",
+        path: src.to_path_buf(),
+        source,
+    })?;
+    Ok(())
+}
+
+fn is_sqlite_corruption(err: &IndexError) -> bool {
+    matches!(
+        err,
+        IndexError::Sqlite {
+            source: rusqlite::Error::SqliteFailure(ffi_err, _),
+            ..
+        } if matches!(
+            ffi_err.code,
+            rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+        )
+    )
+}
+
+fn normalize_folder_prefix(raw: &str) -> Option<String> {
+    let normalized = normalize_vault_path(raw);
+    if normalized.is_empty() {
+        return None;
+    }
+    Some(format!("{}/", normalized.to_ascii_lowercase()))
+}
+
+fn path_matches_normalized_prefix(normalized_path: &str, normalized_prefix: &str) -> bool {
+    normalized_path == normalized_prefix
+        || normalized_path
+            .strip_prefix(normalized_prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 struct IndexFileLock {
     file: File,
 }
@@ -1001,17 +1158,18 @@ struct IndexFileLock {
 impl IndexFileLock {
     fn acquire_exclusive(index_dir: &Path) -> Result<Self, IndexError> {
         let lock_path = index_dir.join(INDEX_LOCK_FILE);
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|source| IndexError::Io {
-                context: "open index.lock",
-                path: lock_path.clone(),
-                source,
-            })?;
+        let mut opts = OpenOptions::new();
+        opts.create(true).read(true).write(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&lock_path).map_err(|source| IndexError::Io {
+            context: "open index.lock",
+            path: lock_path.clone(),
+            source,
+        })?;
         set_private_file_perms(&lock_path)?;
         file.lock().map_err(|source| IndexError::Io {
             context: "acquire exclusive lock on index.lock",
@@ -1035,6 +1193,9 @@ fn generation_filename(gen_num: u64) -> String {
 fn parse_generation_filename(name: &str) -> Option<u64> {
     let rest = name.strip_prefix("index-gen-")?;
     let num_str = rest.strip_suffix(".sqlite")?;
+    if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     num_str.parse::<u64>().ok()
 }
 
@@ -1107,16 +1268,25 @@ fn write_current_pointer_atomic(index_dir: &Path, filename: &str) -> Result<(), 
 }
 
 fn open_sqlite_connection(db_path: &Path) -> Result<Connection, IndexError> {
+    open_sqlite_connection_with_timeout(db_path, DEFAULT_SQLITE_BUSY_TIMEOUT_MS)
+}
+
+fn open_sqlite_connection_with_timeout(
+    db_path: &Path,
+    busy_timeout_ms: u32,
+) -> Result<Connection, IndexError> {
     let conn = Connection::open(db_path).map_err(|source| IndexError::Sqlite {
         context: "open SQLite connection",
         source,
     })?;
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
+    // busy_timeout MUST run first so journal_mode = WAL waits rather than immediately
+    // failing with SQLITE_BUSY under concurrent daemon + CLI access.
+    conn.execute_batch(&format!(
+        "PRAGMA busy_timeout = {busy_timeout_ms};
+         PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
-         PRAGMA foreign_keys = ON;
-         PRAGMA busy_timeout = 5000;",
-    )
+         PRAGMA foreign_keys = ON;"
+    ))
     .map_err(|source| IndexError::Sqlite {
         context: "configure SQLite pragmas",
         source,
@@ -1134,16 +1304,18 @@ fn open_sqlite_connection(db_path: &Path) -> Result<Connection, IndexError> {
 
 fn create_generation_db(db_path: &Path, meta: &IndexMeta) -> Result<Connection, IndexError> {
     // Pre-create with 0600 before SQLite opens it so there is no 0644 window.
-    let _ = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(db_path)
-        .map_err(|source| IndexError::Io {
-            context: "pre-create generation sqlite file",
-            path: db_path.to_path_buf(),
-            source,
-        })?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let _ = opts.open(db_path).map_err(|source| IndexError::Io {
+        context: "pre-create generation sqlite file",
+        path: db_path.to_path_buf(),
+        source,
+    })?;
     set_private_file_perms(db_path)?;
 
     let mut conn = open_sqlite_connection(db_path)?;
@@ -1279,6 +1451,21 @@ fn write_meta(conn: &mut Connection, meta: &IndexMeta) -> Result<(), IndexError>
 }
 
 fn read_meta(conn: &Connection) -> Result<Option<IndexMeta>, IndexError> {
+    let has_meta_table: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|source| IndexError::Sqlite {
+            context: "check meta table existence",
+            source,
+        })?;
+    if has_meta_table.is_none() {
+        return Ok(None);
+    }
+
     let get_key = |key: &str| -> Result<Option<String>, IndexError> {
         conn.query_row(
             "SELECT value FROM meta WHERE key = ?1",
@@ -1310,6 +1497,16 @@ fn read_meta(conn: &Connection) -> Result<Option<IndexMeta>, IndexError> {
     let Some(dim) = get_key("dim")? else {
         return Ok(None);
     };
+    let Some(vector_dtype) = get_key("vector_dtype")? else {
+        return Ok(None);
+    };
+    if vector_dtype != VECTOR_DTYPE_F16 {
+        return Err(IndexError::InvalidMeta {
+            reason: format!(
+                "unsupported meta.vector_dtype '{vector_dtype}', expected '{VECTOR_DTYPE_F16}'"
+            ),
+        });
+    }
     let Some(chunker_version) = get_key("chunker_version")? else {
         return Ok(None);
     };
@@ -1936,6 +2133,27 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].note_path, "knowledge/cpp.md");
 
+        // Plan AC-5 real-SQLite FTS5 assertions: "vault", "search.rs", "com.webdesserts.notes-sync".
+        store
+            .upsert_note(&sample_note(
+                "knowledge/ac5.md",
+                "AC5 Identifiers",
+                "Stored in the vault. See crates/notes-sync/src/tools/search.rs and com.webdesserts.notes-sync.",
+                vec![0.0, 0.0, 1.0, 0.0],
+            ))
+            .unwrap();
+        for query in ["vault", "search.rs", "com.webdesserts.notes-sync"] {
+            let ac5_hits = store
+                .search_fts(query, FtsQueryMode::Search, &["archive/"], None, 10)
+                .unwrap();
+            assert_eq!(
+                ac5_hits.len(),
+                1,
+                "expected AC-5 query {query:?} to match knowledge/ac5.md"
+            );
+            assert_eq!(ac5_hits[0].note_path, "knowledge/ac5.md");
+        }
+
         // Search (AND) mode requires all clauses: adding nonexistent term returns 0.
         let and_miss = store
             .search_fts(
@@ -2054,5 +2272,275 @@ mod tests {
 
         // Calling again is a clean no-op.
         assert!(archive_legacy_json_cache(&vault, &backups_dir).unwrap().is_empty());
+    }
+
+    #[test]
+    fn open_propagates_busy_error_without_overwriting_current() {
+        let tmp = TempDir::new().unwrap();
+        let meta = sample_meta(4);
+        let mut store = IndexStore::open(tmp.path(), &meta).unwrap();
+        assert_eq!(store.generation(), 1);
+
+        // Verify busy_timeout is configured to 5000ms on normal open.
+        let timeout: i64 = store
+            .conn
+            .query_row("PRAGMA busy_timeout;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(timeout, i64::from(DEFAULT_SQLITE_BUSY_TIMEOUT_MS));
+
+        store
+            .upsert_note(&sample_note(
+                "knowledge/keep.md",
+                "Keep Me",
+                "Important note that must survive SQLITE_BUSY",
+                vec![1.0, 0.0, 0.0, 0.0],
+            ))
+            .unwrap();
+        let db_path = store.db_path().to_path_buf();
+        drop(store);
+
+        // Hold an exclusive SQLite lock on generation 1 so a concurrent open hits SQLITE_BUSY.
+        let locker = Connection::open(&db_path).unwrap();
+        locker
+            .execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")
+            .unwrap();
+
+        let err = match IndexStore::open_with_grace_and_timeout(
+            tmp.path(),
+            &meta,
+            DEFAULT_STALE_GEN_GRACE,
+            50,
+        ) {
+            Ok(_) => panic!("open must fail with SQLITE_BUSY while DB is exclusively locked"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(
+                err,
+                IndexError::Sqlite {
+                    source: rusqlite::Error::SqliteFailure(ffi_err, _),
+                    ..
+                } if matches!(
+                    ffi_err.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                )
+            ),
+            "expected SQLITE_BUSY/LOCKED, got: {err:?}"
+        );
+
+        // `current` must remain untouched at generation 1, with no empty gen 2 created.
+        assert_eq!(
+            read_current_pointer(tmp.path()).unwrap(),
+            Some((1, "index-gen-1.sqlite".to_string()))
+        );
+        assert!(!tmp.path().join("index-gen-2.sqlite").exists());
+
+        // Releasing the lock allows normal open and preserves the existing data.
+        locker.execute_batch("ROLLBACK;").unwrap();
+        drop(locker);
+
+        let reopened = IndexStore::open(tmp.path(), &meta).unwrap();
+        assert_eq!(reopened.generation(), 1);
+        assert_eq!(reopened.list_note_stats().unwrap().len(), 1);
+        drop(reopened);
+
+        // Genuine SQLite corruption DOES rebuild cleanly into generation 2.
+        fs::write(&db_path, b"not a valid sqlite database file").unwrap();
+        let rebuilt = IndexStore::open(tmp.path(), &meta).unwrap();
+        assert_eq!(rebuilt.generation(), 2);
+    }
+
+    #[test]
+    fn search_fts_normalizes_excluded_prefixes_and_path_prefix_segment_boundaries() {
+        let tmp = TempDir::new().unwrap();
+        let mut store = IndexStore::open(tmp.path(), &sample_meta(4)).unwrap();
+
+        for path in [
+            "Private/secret.md",
+            "Archive/old.md",
+            "private-notes/allowed.md",
+            "plans/a.md",
+            "Plans/b.md",
+            "plans-old/a.md",
+        ] {
+            store
+                .upsert_note(&sample_note(
+                    path,
+                    "Shared Title",
+                    "Contains common_search_token for filtering verification.",
+                    vec![1.0, 0.0, 0.0, 0.0],
+                ))
+                .unwrap();
+        }
+
+        // Case-insensitive + segment-boundary exclusion; empty prefix is ignored.
+        let hits = store
+            .search_fts(
+                "common_search_token",
+                FtsQueryMode::Search,
+                &["private/", "archive/", ""],
+                None,
+                20,
+            )
+            .unwrap();
+        let paths: Vec<&str> = hits.iter().map(|h| h.note_path.as_str()).collect();
+        assert!(
+            !paths.contains(&"Private/secret.md"),
+            "Private/secret.md must be excluded: {paths:?}"
+        );
+        assert!(
+            !paths.contains(&"Archive/old.md"),
+            "Archive/old.md must be excluded: {paths:?}"
+        );
+        assert!(
+            paths.contains(&"private-notes/allowed.md"),
+            "sibling folder private-notes/ must NOT be excluded: {paths:?}"
+        );
+
+        // Excluded prefix without trailing slash or with leading `./` still enforces segment boundary.
+        let hits_no_slash = store
+            .search_fts(
+                "common_search_token",
+                FtsQueryMode::Search,
+                &["private", "./archive"],
+                None,
+                20,
+            )
+            .unwrap();
+        let paths_no_slash: Vec<&str> = hits_no_slash.iter().map(|h| h.note_path.as_str()).collect();
+        assert!(!paths_no_slash.contains(&"Private/secret.md"));
+        assert!(!paths_no_slash.contains(&"Archive/old.md"));
+        assert!(paths_no_slash.contains(&"private-notes/allowed.md"));
+
+        // `path_prefix = Some("plans")` matches `plans/a.md` and `Plans/b.md`, NOT `plans-old/a.md`.
+        let plan_hits = store
+            .search_fts(
+                "common_search_token",
+                FtsQueryMode::Search,
+                &["private/", "archive/"],
+                Some("plans"),
+                20,
+            )
+            .unwrap();
+        let plan_paths: Vec<&str> = plan_hits.iter().map(|h| h.note_path.as_str()).collect();
+        assert_eq!(plan_paths, vec!["Plans/b.md", "plans/a.md"]);
+    }
+
+    #[test]
+    fn commit_generation_rejects_stale_or_missing_staging() {
+        let tmp = TempDir::new().unwrap();
+        let meta = sample_meta(4);
+        let mut store = IndexStore::open(tmp.path(), &meta).unwrap();
+        assert_eq!(store.generation(), 1);
+
+        let staging_gen2 = store.begin_rebuild_generation(&meta).unwrap();
+        assert_eq!(staging_gen2.generation(), 2);
+        let staging_gen3 = store.begin_rebuild_generation(&meta).unwrap();
+        assert_eq!(staging_gen3.generation(), 3);
+
+        // Commit gen 3 first.
+        assert_eq!(
+            store
+                .commit_generation(staging_gen3, Duration::from_secs(300))
+                .unwrap(),
+            3
+        );
+
+        // Attempting to commit stale gen 2 must fail and leave current at gen 3.
+        let err = store
+            .commit_generation(staging_gen2, Duration::from_secs(300))
+            .unwrap_err();
+        assert!(matches!(err, IndexError::InvalidMeta { .. }));
+        assert_eq!(
+            read_current_pointer(tmp.path()).unwrap(),
+            Some((3, "index-gen-3.sqlite".to_string()))
+        );
+
+        // Missing staging DB file must also fail cleanly.
+        let staging_gen4 = store.begin_rebuild_generation(&meta).unwrap();
+        fs::remove_file(staging_gen4.db_path()).unwrap();
+        let err = store
+            .commit_generation(staging_gen4, Duration::from_secs(300))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            IndexError::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound
+        ));
+    }
+
+    #[test]
+    fn decode_f16_rejects_zero_dim_overflow_and_non_finite_values() {
+        assert!(matches!(
+            decode_f16_to_f32(&[], 0),
+            Err(IndexError::InvalidVector { .. })
+        ));
+        assert!(matches!(
+            decode_f16_to_f32(&[], usize::MAX),
+            Err(IndexError::InvalidVector { .. })
+        ));
+
+        for bad in [f16::NAN, f16::INFINITY, f16::NEG_INFINITY] {
+            let mut blob = Vec::new();
+            blob.extend_from_slice(&f16::from_f32(1.0).to_le_bytes());
+            blob.extend_from_slice(&bad.to_le_bytes());
+            assert!(
+                matches!(
+                    decode_f16_to_f32(&blob, 2),
+                    Err(IndexError::InvalidVector { .. })
+                ),
+                "expected InvalidVector for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_generation_filename_requires_ascii_digits_and_meta_validates_vector_dtype() {
+        assert_eq!(parse_generation_filename("index-gen-42.sqlite"), Some(42));
+        assert_eq!(parse_generation_filename("index-gen-+1.sqlite"), None);
+        assert_eq!(parse_generation_filename("index-gen-.sqlite"), None);
+        assert_eq!(parse_generation_filename("index-gen-1a.sqlite"), None);
+
+        let tmp = TempDir::new().unwrap();
+        let meta = sample_meta(4);
+        let store = IndexStore::open(tmp.path(), &meta).unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE meta SET value = 'f32' WHERE key = 'vector_dtype'",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            read_meta(&store.conn),
+            Err(IndexError::InvalidMeta { .. })
+        ));
+        drop(store);
+
+        // Re-opening rebuilds cleanly into generation 2 with f16 dtype.
+        let rebuilt = IndexStore::open(tmp.path(), &meta).unwrap();
+        assert_eq!(rebuilt.generation(), 2);
+    }
+
+    #[test]
+    fn copy_archive_cross_device_preserves_content_perms_and_removes_source() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("legacy.json");
+        let backups_dir = tmp.path().join("backups");
+        ensure_private_dir(&backups_dir).unwrap();
+        let target = backups_dir.join("legacy-123.json");
+
+        let payload = r#"{"ok":true}"#;
+        fs::write(&src, payload).unwrap();
+
+        copy_archive_cross_device(&src, &backups_dir, &target).unwrap();
+        assert!(!src.exists(), "source must be removed after backup persists");
+        assert_eq!(fs::read_to_string(&target).unwrap(), payload);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 }

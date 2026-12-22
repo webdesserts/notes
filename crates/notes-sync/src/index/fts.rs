@@ -116,7 +116,7 @@ pub fn build_recommend_query(raw: &str) -> Option<SanitizedFtsQuery> {
     struct Candidate {
         normalized: String,
         clause: String,
-        first_pos: usize,
+        first_pos: (usize, usize),
         count: usize,
         is_compound: bool,
         has_digit: bool,
@@ -135,12 +135,19 @@ pub fn build_recommend_query(raw: &str) -> Option<SanitizedFtsQuery> {
             continue;
         }
 
+        // Do not treat English contractions/possessives whose only internal punctuation
+        // is an ASCII or curly apostrophe (`'` / `’`) as compound code identifiers.
+        let only_apostrophe_punct = trimmed
+            .chars()
+            .filter(|c| !c.is_alphanumeric())
+            .all(|c| matches!(c, '\'' | '\u{2019}'));
+
         // If this is a compound identifier (e.g., `search.rs`, `personalized_pagerank`,
         // `foo:bar`, `a-b`), keep it as a phrase if at least one part is informative.
-        if parts.len() >= 2 && parts.len() <= 5 {
+        if parts.len() >= 2 && parts.len() <= 5 && !only_apostrophe_punct {
             let any_informative = parts
                 .iter()
-                .any(|p| p.len() >= 2 && !is_stopword(p));
+                .any(|p| p.chars().count() >= 2 && !is_stopword(p));
             if any_informative {
                 let normalized = parts.join(" ");
                 let has_digit = parts.iter().any(|p| p.chars().any(|c| c.is_ascii_digit()));
@@ -151,7 +158,7 @@ pub fn build_recommend_query(raw: &str) -> Option<SanitizedFtsQuery> {
                     .or_insert(Candidate {
                         normalized,
                         clause: format_fts_phrase(&parts),
-                        first_pos: pos,
+                        first_pos: (pos, 0),
                         count: 1,
                         is_compound: true,
                         has_digit,
@@ -162,7 +169,7 @@ pub fn build_recommend_query(raw: &str) -> Option<SanitizedFtsQuery> {
         }
 
         // Otherwise add individual non-stopword alphanumeric parts.
-        for part in parts {
+        for (sub_idx, part) in parts.into_iter().enumerate() {
             if part.chars().count() < 2 || is_stopword(&part) {
                 continue;
             }
@@ -174,7 +181,7 @@ pub fn build_recommend_query(raw: &str) -> Option<SanitizedFtsQuery> {
                 .or_insert(Candidate {
                     clause: format_fts_phrase(std::slice::from_ref(&part)),
                     normalized: part,
-                    first_pos: pos,
+                    first_pos: (pos, sub_idx),
                     count: 1,
                     is_compound: false,
                     has_digit,
@@ -189,7 +196,7 @@ pub fn build_recommend_query(raw: &str) -> Option<SanitizedFtsQuery> {
 
     let mut candidates: Vec<Candidate> = by_key.into_values().collect();
     // Rank candidates: compound identifiers & digit-bearing tokens (SHAs/ports/versions)
-    // first, then term frequency (log-dampened) and length, with stable tie-break on position.
+    // first, then term frequency (log-dampened) and length, with deterministic tie-breaks.
     candidates.sort_by(|a, b| {
         let score = |c: &Candidate| -> f64 {
             let tf = 1.0 + (c.count as f64).ln();
@@ -201,11 +208,16 @@ pub fn build_recommend_query(raw: &str) -> Option<SanitizedFtsQuery> {
         score(b)
             .total_cmp(&score(a))
             .then_with(|| a.first_pos.cmp(&b.first_pos))
+            .then_with(|| a.normalized.cmp(&b.normalized))
     });
 
     candidates.truncate(MAX_RECOMMEND_TERMS);
     // Re-sort selected terms by original appearance order for deterministic output.
-    candidates.sort_by_key(|c| c.first_pos);
+    candidates.sort_by(|a, b| {
+        a.first_pos
+            .cmp(&b.first_pos)
+            .then_with(|| a.normalized.cmp(&b.normalized))
+    });
 
     let clauses: Vec<String> = candidates.iter().map(|c| c.clause.clone()).collect();
     let terms: Vec<String> = candidates.into_iter().map(|c| c.normalized).collect();
@@ -260,13 +272,17 @@ pub fn matched_query_terms(query_terms: &[String], haystacks: &[&str]) -> Vec<St
     if query_terms.is_empty() {
         return Vec::new();
     }
-    // Join tokenized haystacks with spaces, padded at both ends for boundary matching.
+    // Join tokenized haystacks with spaces, padded at both ends for boundary matching,
+    // inserting a `\0` sentinel between distinct haystacks so multi-token phrases
+    // cannot falsely match across field boundaries (matching SQLite FTS5 columns).
     let mut normalized_corpus = String::from(" ");
     for h in haystacks {
         for part in extract_alnum_parts(h) {
             normalized_corpus.push_str(&part);
             normalized_corpus.push(' ');
         }
+        normalized_corpus.push('\0');
+        normalized_corpus.push(' ');
     }
 
     query_terms
@@ -366,6 +382,7 @@ fn is_stopword(word: &str) -> bool {
             | "after"
             | "again"
             | "against"
+            | "ain"
             | "all"
             | "also"
             | "am"
@@ -373,6 +390,7 @@ fn is_stopword(word: &str) -> bool {
             | "and"
             | "any"
             | "are"
+            | "aren"
             | "as"
             | "at"
             | "be"
@@ -388,10 +406,14 @@ fn is_stopword(word: &str) -> bool {
             | "can"
             | "cool"
             | "could"
+            | "couldn"
             | "did"
+            | "didn"
             | "do"
             | "does"
+            | "doesn"
             | "doing"
+            | "don"
             | "done"
             | "down"
             | "during"
@@ -406,8 +428,11 @@ fn is_stopword(word: &str) -> bool {
             | "got"
             | "great"
             | "had"
+            | "hadn"
             | "has"
+            | "hasn"
             | "have"
+            | "haven"
             | "having"
             | "he"
             | "hello"
@@ -425,6 +450,7 @@ fn is_stopword(word: &str) -> bool {
             | "in"
             | "into"
             | "is"
+            | "isn"
             | "it"
             | "its"
             | "itself"
@@ -437,13 +463,16 @@ fn is_stopword(word: &str) -> bool {
             | "may"
             | "me"
             | "might"
+            | "mightn"
             | "more"
             | "most"
             | "much"
             | "must"
+            | "mustn"
             | "my"
             | "myself"
             | "need"
+            | "needn"
             | "nice"
             | "no"
             | "nor"
@@ -469,8 +498,10 @@ fn is_stopword(word: &str) -> bool {
             | "re"
             | "same"
             | "see"
+            | "shan"
             | "she"
             | "should"
+            | "shouldn"
             | "so"
             | "some"
             | "still"
@@ -505,9 +536,11 @@ fn is_stopword(word: &str) -> bool {
             | "very"
             | "want"
             | "was"
+            | "wasn"
             | "we"
             | "well"
             | "were"
+            | "weren"
             | "what"
             | "when"
             | "where"
@@ -518,8 +551,10 @@ fn is_stopword(word: &str) -> bool {
             | "why"
             | "will"
             | "with"
+            | "won"
             | "work"
             | "would"
+            | "wouldn"
             | "yes"
             | "yet"
             | "you"
@@ -634,5 +669,59 @@ mod tests {
             &["NotesSync", "See crates/notes-sync/src/tools/search.rs in the vault."],
         );
         assert_eq!(matched, vec!["search rs", "vault"]);
+    }
+
+    #[test]
+    fn matched_query_terms_does_not_match_phrases_across_field_boundaries() {
+        let terms = vec!["search rs".to_string(), "search".to_string()];
+        // "search" at end of title + "rs" at start of tags must NOT match phrase "search rs".
+        let matched = matched_query_terms(&terms, &["Notes search", "rs tag"]);
+        assert_eq!(matched, vec!["search"]);
+
+        // Within a single field, "search.rs" matches "search rs".
+        let same_field = matched_query_terms(&terms, &["See search.rs", "other"]);
+        assert_eq!(same_field, vec!["search rs", "search"]);
+    }
+
+    #[test]
+    fn recommend_filters_english_contractions_and_does_not_boost_apostrophes() {
+        // Pure contractions + stopwords return None.
+        assert!(
+            build_recommend_query("don't didn't wasn't shouldn't won’t couldn't isn't aren't")
+                .is_none()
+        );
+
+        // Contractions must never displace technical terms from the 12-term budget.
+        let query = "We don't think it didn't work, wasn't it shouldn't haven't wouldn't \
+            couldn't aren't isn't won't: alpha beta gamma delta epsilon zeta eta theta \
+            iota kappa lambda mu sqlite's";
+        let q = build_recommend_query(query).expect("technical terms remain");
+        for contraction in ["don t", "didn t", "wasn t", "shouldn t", "don", "didn", "wasn"] {
+            assert!(
+                !q.terms.iter().any(|t| t == contraction),
+                "contraction {contraction:?} must not appear in recommend terms: {:?}",
+                q.terms
+            );
+        }
+        assert!(
+            q.terms.iter().any(|t| t == "sqlite"),
+            "possessive stem 'sqlite' should remain as a normal term: {:?}",
+            q.terms
+        );
+        assert!(
+            !q.terms.iter().any(|t| t == "sqlite s"),
+            "possessive must not be emitted as a compound phrase: {:?}",
+            q.terms
+        );
+    }
+
+    #[test]
+    fn recommend_is_deterministic_on_multi_segment_first_pos_ties() {
+        let input = "crates/notes-sync/src/index/store.rs/alpha/bravo/charlie/delta/echo/foxtrot/golf/hotel/india/juliet";
+        let baseline = build_recommend_query(input).expect("recommend query");
+        for _ in 0..16 {
+            let next = build_recommend_query(input).expect("recommend query");
+            assert_eq!(next, baseline);
+        }
     }
 }

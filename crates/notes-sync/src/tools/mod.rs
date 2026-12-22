@@ -1,5 +1,5 @@
 pub mod backlinks;
-mod common;
+pub(crate) mod common;
 pub mod delete_note;
 pub mod get_note_info;
 pub mod move_note;
