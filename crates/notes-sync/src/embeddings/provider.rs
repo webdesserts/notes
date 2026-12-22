@@ -154,14 +154,15 @@ pub trait EmbeddingProvider: Send + Sync {
     /// Local weight-based providers may return `None` before [`Self::initialize`]
     /// has loaded the model assets.
     ///
-    /// **Uniqueness invariant:** Persistence (`persist.rs`) relies on
-    /// `model_fingerprint` + `dim` to detect model switches without a separate
-    /// `model_id` field in the v1 cache envelope. Implementations **must**
-    /// incorporate `provider_id`, `model_id`, `max_tokens`, and pooling/prefix
-    /// semantics (or cryptographic hashes of the full model/tokenizer config
-    /// and weights) into the returned fingerprint so switching between models
-    /// that share a dimension (e.g. `all-MiniLM-L6-v2` 384d -> `bge-small-en-v1.5`
-    /// 384d) always invalidates cached vectors.
+    /// **Uniqueness invariant:** SQLite index persistence
+    /// ([`crate::index::store::IndexMeta`]) checks `model_fingerprint` alongside
+    /// `provider_id`, `model_id`, and `dim` to determine generation
+    /// compatibility on open. Implementations **must** incorporate `provider_id`,
+    /// `model_id`, `max_tokens`, and pooling/prefix semantics (or cryptographic
+    /// hashes of the full model/tokenizer config and weights) into the returned
+    /// fingerprint so switching between models or configurations that share a
+    /// dimension (e.g. `all-MiniLM-L6-v2` 384d -> `bge-small-en-v1.5` 384d, or
+    /// updated local weights) always triggers a clean SQLite generation rebuild.
     fn model_fingerprint(&self) -> Option<String>;
 
     /// Perform any one-time async initialization (model download, weight load,

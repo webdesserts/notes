@@ -91,7 +91,7 @@ ndarray.workspace = true
 # Regex for query-text link extraction and whitespace normalization (search.rs)
 regex = "1"
 
-# Unique same-directory temp files for atomic cache snapshot replacement
+# Unique same-directory temp files for SQLite index pointer swaps and model downloads
 tempfile.workspace = true
 
 # Lazy static initialization
