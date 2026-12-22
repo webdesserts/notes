@@ -75,6 +75,11 @@ futures-util = { version = "0.3" }
 # Hashing for cache keys
 sha2 = "0.10"
 hex = "0.4"
+blake3.workspace = true
+
+# Local hybrid search SQLite store (FTS5 + f16 vectors)
+rusqlite.workspace = true
+half.workspace = true
 
 # Semantic embeddings
 semantic-embeddings = { path = "../semantic-embeddings" }
