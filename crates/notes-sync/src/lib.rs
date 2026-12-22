@@ -18,6 +18,7 @@ pub mod cli;
 mod config;
 mod embeddings;
 mod graph;
+pub mod index;
 mod tools;
 mod watcher;
 

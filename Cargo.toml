@@ -39,6 +39,10 @@ loro = "1.13"
 # Portable content hashing (deterministic across machines — pure-Rust, no SIMD/iroh deps)
 blake3 = "1"
 
+# Local hybrid search index (FTS5 + f16 vector BLOBs)
+rusqlite = { version = "0.37", features = ["bundled", "modern_sqlite"] }
+half = "2"
+
 # Serialization (for sync crates)
 serde_yaml = "0.9"
 bincode = "1.3"
