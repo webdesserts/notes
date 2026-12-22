@@ -1745,7 +1745,7 @@ dependencies = [
 
 [[package]]
 name = "desktop"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "app-config",
@@ -5174,7 +5174,7 @@ dependencies = [
 
 [[package]]
 name = "notes-core"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "async-trait",
  "dirs",
@@ -5193,7 +5193,7 @@ dependencies = [
 
 [[package]]
 name = "notes-sync"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "app-config",
@@ -7392,7 +7392,7 @@ dependencies = [
 
 [[package]]
 name = "semantic-embeddings"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -8116,7 +8116,7 @@ dependencies = [
 
 [[package]]
 name = "sync-daemon"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -9571,7 +9571,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vault-sync"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "async-trait",

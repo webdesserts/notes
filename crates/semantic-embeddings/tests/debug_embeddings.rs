@@ -56,14 +56,14 @@ fn debug_embeddings() {
     println!("\nFirst 20 dimensions:");
     println!(
         "  Emb1: {:?}",
-        &emb1[..20]
+        emb1[..20]
             .iter()
             .map(|x| format!("{:.4}", x))
             .collect::<Vec<_>>()
     );
     println!(
         "  Emb2: {:?}",
-        &emb2[..20]
+        emb2[..20]
             .iter()
             .map(|x| format!("{:.4}", x))
             .collect::<Vec<_>>()
