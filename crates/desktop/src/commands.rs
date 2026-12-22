@@ -253,10 +253,7 @@ pub async fn save_settings(
     validate_vault_path(&vault_path)?;
 
     host.restart_after(move |paths| {
-        let mut settings = AppSettings::load(paths)?;
-        settings.set_relay_url(Some(relay_url));
-        settings.set_vault_path(vault_path.into());
-        settings.save(paths)
+        AppSettings::update_ui_settings(paths, Some(relay_url), vault_path.into())
     })
     .await
     .map_err(|e| format!("{e:#}"))

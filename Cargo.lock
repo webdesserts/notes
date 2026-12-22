@@ -4955,11 +4955,11 @@ name = "notes-sync"
 version = "0.6.3"
 dependencies = [
  "anyhow",
+ "app-config",
  "async-trait",
  "axum",
  "blake3",
  "clap",
- "dirs",
  "futures-util",
  "half",
  "hex",
@@ -4981,6 +4981,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
+ "toml 0.8.23",
  "tower",
  "tracing",
  "tracing-subscriber",

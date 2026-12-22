@@ -10,7 +10,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
+use notes::config::{EmbeddingConfig, SearchConfig};
 use serde_json::{Value, json};
 use sync_daemon::daemon::DaemonRunConfig;
 use sync_daemon::pair_api::DaemonControl;
@@ -38,6 +39,8 @@ pub struct LaunchConfig {
     pub mcp_listen: String,
     pub relay_listen: Option<String>,
     pub advertised_relay_url: Option<String>,
+    pub embeddings: EmbeddingConfig,
+    pub search: SearchConfig,
 }
 
 fn env_nonempty(key: &str) -> Option<String> {
@@ -97,12 +100,26 @@ pub fn launch_config(paths: &NotesDesktopPaths) -> Result<LaunchConfig> {
         ),
     }
 
+    let mut embeddings = settings.embeddings().clone();
+    embeddings
+        .apply_env()
+        .context("apply NOTES_EMBED_* overrides")?;
+    embeddings = embeddings.normalized();
+    embeddings
+        .validate()
+        .context("validate [embeddings] config")?;
+
+    let search = settings.search().clone();
+    search.validate().context("validate [search] config")?;
+
     Ok(LaunchConfig {
         vault_path,
         mcp_listen: env_nonempty("NOTES_MCP_LISTEN")
             .unwrap_or_else(|| DEFAULT_MCP_LISTEN.to_string()),
         relay_listen,
         advertised_relay_url,
+        embeddings,
+        search,
     })
 }
 
@@ -235,12 +252,14 @@ impl DaemonHost {
         let mcp_token = token.child_token();
         let mcp_vault = config.vault_path.to_string_lossy().into_owned();
         let mcp_listen = config.mcp_listen.clone();
+        let mcp_embeddings = config.embeddings.clone();
+        let mcp_search = config.search.clone();
         let mcp_task = tauri::async_runtime::spawn(async move {
             info!("Notes MCP server: starting on http://{}/mcp", mcp_listen);
             let shutdown = async move { mcp_token.cancelled().await };
-            if let Err(e) =
-                notes::serve_http(notes::Config::new(&mcp_vault), &mcp_listen, shutdown).await
-            {
+            let notes_config =
+                notes::Config::with_settings(&mcp_vault, mcp_embeddings, mcp_search);
+            if let Err(e) = notes::serve_http(notes_config, &mcp_listen, shutdown).await {
                 warn!("Notes MCP server on {} stopped: {}", mcp_listen, e);
             }
         });
