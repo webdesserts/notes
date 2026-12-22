@@ -14,7 +14,7 @@
 //!
 //! Ranks section candidates with pre-registered RRF (`k = 60.0`, `w_lex = 1.0`,
 //! `w_sem = 1.0`, `w_graph = 0.6`) and gates/scores with calibrated weighted
-//! Noisy-OR confidence (`alpha_lex = 0.85`, `alpha_sem = 0.80`,
+//! Noisy-OR confidence (`alpha_sem = 0.85`, `alpha_lex = 0.80`,
 //! `alpha_graph = 0.45`).
 
 use std::collections::{HashMap, HashSet};
@@ -36,8 +36,9 @@ use crate::graph::{
 };
 use crate::index::fts::{FtsQueryMode, normalize_bm25_saturating};
 use crate::index::store::{
-    ChunkIndexInput, FtsChunkHit, IndexError, IndexStore, NoteIndexInput, SectionIndexInput,
-    SectionLinkInput, StoredChunkMeta, content_hash_sha256_12, dot_product,
+    ChunkIndexInput, ChunkVectorMatrix, FtsChunkHit, IndexError, IndexStore, NoteIndexInput,
+    SectionIndexInput, SectionLinkInput, StoredChunkMeta, StoredNoteStat, content_hash_sha256_12,
+    dot_product,
 };
 use crate::tools::common::normalize_vault_path;
 
@@ -53,13 +54,13 @@ pub const SEMANTIC_CAL_SPAN: f64 = 0.25;
 /// Locked Gate `G1` PPR half-saturation constant (`P_0.5 = 0.05`).
 pub const PPR_HALF_SATURATION: f64 = crate::graph::PPR_HALF_SATURATION as f64;
 
-/// Locked Gate `G1` weighted Noisy-OR lexical weight.
-pub const ALPHA_LEX: f64 = 0.85;
+/// Locked Gate `G1` weighted Noisy-OR semantic weight (`0.85`).
+pub const ALPHA_SEM: f64 = 0.85;
 
-/// Locked Gate `G1` weighted Noisy-OR semantic weight.
-pub const ALPHA_SEM: f64 = 0.80;
+/// Locked Gate `G1` weighted Noisy-OR lexical weight (`0.80`).
+pub const ALPHA_LEX: f64 = 0.80;
 
-/// Locked Gate `G1` weighted Noisy-OR graph weight.
+/// Locked Gate `G1` weighted Noisy-OR graph weight (`0.45`).
 pub const ALPHA_GRAPH: f64 = 0.45;
 
 /// Pre-registered Reciprocal Rank Fusion smoothing constant (`k = 60.0`).
@@ -338,7 +339,7 @@ pub fn calibrate_graph(raw_ppr: f64) -> f64 {
 }
 
 /// Locked Gate `G1` weighted Noisy-OR calibrated confidence:
-/// `1.0 - (1.0 - 0.85 * s_lex) * (1.0 - 0.80 * s_sem_cal) * (1.0 - 0.45 * s_graph)`.
+/// `1.0 - (1.0 - 0.85 * s_sem_cal) * (1.0 - 0.80 * s_lex) * (1.0 - 0.45 * s_graph)`.
 pub fn calibrated_confidence(s_lex: f64, s_sem_cal: f64, s_graph: f64) -> f64 {
     let lex = if s_lex.is_finite() {
         s_lex.clamp(0.0, 1.0)
@@ -416,6 +417,9 @@ pub fn normalize_folder_prefix(raw: &str) -> Option<String> {
 
 /// Whether `path` (vault-relative) is excluded given `excluded_folders` and
 /// `include_folders` opt-ins.
+///
+/// `include_folders` supports both folder prefixes (e.g. `"archive/journal/"`)
+/// and single-file opt-ins (e.g. `"archive/old.md"`).
 pub fn is_path_excluded(
     path: &str,
     excluded_folders: &[String],
@@ -425,11 +429,14 @@ pub fn is_path_excluded(
     if normalized.is_empty() {
         return false;
     }
-    if include_folders
-        .iter()
-        .filter_map(|f| normalize_folder_prefix(f))
-        .any(|prefix| normalized.starts_with(&prefix))
-    {
+    if include_folders.iter().any(|f| {
+        let prefix = normalize_vault_path(f).to_ascii_lowercase();
+        !prefix.is_empty()
+            && (normalized == prefix
+                || normalized
+                    .strip_prefix(&prefix)
+                    .is_some_and(|rest| rest.starts_with('/')))
+    }) {
         return false;
     }
     excluded_folders
@@ -584,10 +591,209 @@ pub async fn retrieve(
     )
 }
 
-/// Synchronous core retrieval kernel executed after query embedding (so callers
-/// holding a `Mutex<IndexStore>` never hold the lock across `.await`).
+/// Internal state protected by [`std::sync::Mutex`] inside [`IndexHandle`].
+struct CachedIndexStore {
+    store: IndexStore,
+    /// Cached full chunk vector matrix (`chunks` + decoded `f32` vectors),
+    /// lazily populated on semantic queries and invalidated on any mutation.
+    cached_vectors: Option<Arc<ChunkVectorMatrix>>,
+    /// Cached chunk metadata without decoded `f32` vectors, lazily populated
+    /// on lexical-only / seed-only queries when `cached_vectors` is `None`.
+    cached_metadata: Option<Arc<ChunkVectorMatrix>>,
+}
+
+impl CachedIndexStore {
+    fn new(store: IndexStore) -> Self {
+        Self {
+            store,
+            cached_vectors: None,
+            cached_metadata: None,
+        }
+    }
+
+    fn invalidate_cache(&mut self) {
+        self.cached_vectors = None;
+        self.cached_metadata = None;
+    }
+
+    fn matrix_for_query(
+        &mut self,
+        needs_vectors: bool,
+    ) -> Result<Arc<ChunkVectorMatrix>, IndexError> {
+        if needs_vectors {
+            if let Some(mat) = &self.cached_vectors {
+                return Ok(Arc::clone(mat));
+            }
+            let mat = Arc::new(self.store.load_chunk_vector_matrix()?);
+            self.cached_vectors = Some(Arc::clone(&mat));
+            self.cached_metadata = None;
+            Ok(mat)
+        } else {
+            if let Some(mat) = &self.cached_vectors {
+                return Ok(Arc::clone(mat));
+            }
+            if let Some(mat) = &self.cached_metadata {
+                return Ok(Arc::clone(mat));
+            }
+            let mat = Arc::new(self.store.load_chunk_metadata_only()?);
+            self.cached_metadata = Some(Arc::clone(&mat));
+            Ok(mat)
+        }
+    }
+}
+
+/// Async-safe handle to [`IndexStore`] that offloads all synchronous SQLite
+/// I/O and vector scans onto [`tokio::task::spawn_blocking`], caches the
+/// in-memory [`ChunkVectorMatrix`] between writes, and coordinates single-flight
+/// vault indexing.
+#[derive(Clone)]
+pub struct IndexHandle {
+    inner: Arc<std::sync::Mutex<CachedIndexStore>>,
+    dim: usize,
+    index_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl IndexHandle {
+    /// Wrap an opened [`IndexStore`] in a cached, `spawn_blocking`-backed handle.
+    pub fn new(store: IndexStore) -> Self {
+        let dim = store.meta().dim;
+        Self {
+            inner: Arc::new(std::sync::Mutex::new(CachedIndexStore::new(store))),
+            dim,
+            index_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    /// Vector dimension recorded in the store's `IndexMeta`.
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    /// Acquire the single-flight indexing lock without blocking if another task
+    /// is already indexing the vault.
+    pub fn try_lock_indexing(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        self.index_lock.clone().try_lock_owned().ok()
+    }
+
+    /// Acquire the single-flight indexing lock asynchronously.
+    pub async fn lock_indexing(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.index_lock.clone().lock_owned().await
+    }
+
+    /// Wait until any in-flight indexing pass has released the single-flight lock.
+    #[cfg(test)]
+    pub async fn wait_for_indexing(&self) {
+        let _guard = self.index_lock.lock().await;
+    }
+
+    /// List `(path, content_hash, mtime_ns, ...)` stats for all indexed notes
+    /// off the Tokio async worker thread.
+    pub async fn list_note_stats(&self) -> Result<Vec<StoredNoteStat>, IndexError> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.store.list_note_stats()
+        })
+        .await
+        .map_err(|e| IndexError::TaskJoin {
+            reason: format!("list_note_stats task failed: {e}"),
+        })?
+    }
+
+    /// Upsert a batch of notes off the Tokio async worker thread and invalidate
+    /// the cached chunk matrix if at least one note was written.
+    pub async fn upsert_notes_batch(&self, notes: Vec<NoteIndexInput>) -> Result<usize, IndexError> {
+        if notes.is_empty() {
+            return Ok(0);
+        }
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut written = 0usize;
+            for note in &notes {
+                match guard.store.upsert_note(note) {
+                    Ok(()) => written += 1,
+                    Err(err) => {
+                        tracing::warn!(
+                            path = %note.path,
+                            error = %err,
+                            "Failed to upsert note into IndexStore"
+                        );
+                    }
+                }
+            }
+            if written > 0 {
+                guard.invalidate_cache();
+            }
+            Ok(written)
+        })
+        .await
+        .map_err(|e| IndexError::TaskJoin {
+            reason: format!("upsert_notes_batch task failed: {e}"),
+        })?
+    }
+
+    /// Run hybrid retrieval off the Tokio async worker thread using the cached
+    /// [`ChunkVectorMatrix`] (or lightweight metadata-only cache when
+    /// `query_embedding` is `None`).
+    pub async fn retrieve_with_query_embedding(
+        &self,
+        snapshot: Arc<GraphSnapshot>,
+        query_embedding: Option<Vec<f32>>,
+        degraded_reason: Option<String>,
+        request: RetrievalRequest,
+    ) -> Result<RetrievalOutcome, IndexError> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            let needs_vectors = query_embedding.is_some();
+            let matrix = guard.matrix_for_query(needs_vectors)?;
+            retrieve_with_matrix(
+                &guard.store,
+                &matrix,
+                &snapshot,
+                query_embedding.as_deref(),
+                degraded_reason,
+                &request,
+            )
+        })
+        .await
+        .map_err(|e| IndexError::TaskJoin {
+            reason: format!("retrieval blocking task failed: {e}"),
+        })?
+    }
+}
+
+/// Synchronous core retrieval kernel executed after query embedding (loads the
+/// chunk matrix or metadata from `store` and delegates to
+/// [`retrieve_with_matrix`]).
 pub fn retrieve_with_query_embedding(
     store: &IndexStore,
+    snapshot: &GraphSnapshot,
+    query_embedding: Option<&[f32]>,
+    degraded_reason: Option<String>,
+    request: &RetrievalRequest,
+) -> Result<RetrievalOutcome, IndexError> {
+    let matrix = if query_embedding.is_some() {
+        store.load_chunk_vector_matrix()?
+    } else {
+        store.load_chunk_metadata_only()?
+    };
+    retrieve_with_matrix(
+        store,
+        &matrix,
+        snapshot,
+        query_embedding,
+        degraded_reason,
+        request,
+    )
+}
+
+/// Synchronous core retrieval kernel operating over a preloaded or cached
+/// [`ChunkVectorMatrix`].
+pub fn retrieve_with_matrix(
+    store: &IndexStore,
+    matrix: &ChunkVectorMatrix,
     snapshot: &GraphSnapshot,
     query_embedding: Option<&[f32]>,
     mut degraded_reason: Option<String>,
@@ -667,9 +873,6 @@ pub fn retrieve_with_query_embedding(
             results: Vec::new(),
         });
     }
-
-    // Load chunk vector matrix from SQLite (metadata + f32 vectors).
-    let matrix = store.load_chunk_vector_matrix()?;
 
     // Verify query embedding dimensionality against the store's vector matrix.
     let active_query_vec: Option<Vec<f32>> = match query_embedding {
@@ -763,6 +966,7 @@ pub fn retrieve_with_query_embedding(
     // -----------------------------------------------------------------------
     if let Some(q_vec) = active_query_vec.as_deref()
         && !matrix.chunks.is_empty()
+        && matrix.vectors.len() >= matrix.chunks.len() * matrix.dim
     {
         // Aggregate per-section best & second-best cosine across chunks.
         let mut sem_agg: HashMap<String, SemSectionAccum> = HashMap::new();
@@ -788,9 +992,10 @@ pub fn retrieve_with_query_embedding(
                 let c1 = calibrate_semantic(acc.best_cos);
                 let c2 = calibrate_semantic(acc.second_cos);
                 let s_sem_cal = (c1 + SECOND_CHUNK_SEM_WEIGHT * c2).clamp(0.0, 1.0);
-                // Keep positive-cosine sections so RRF & metadata stay informative,
-                // sorted by calibrated semantic score first, raw cosine second.
-                if acc.best_cos > 0.0 {
+                // Only assign semantic RRF rank to sections above the calibrated
+                // semantic floor (`s_sem_cal > 0.0`), matching `lex_ranked` (`s_lex > 0.0`)
+                // so noise-floor cosine scores never distort RRF for graph-only hits.
+                if s_sem_cal > 0.0 {
                     Some((addr, s_sem_cal, acc.best_cos, acc.best_row_idx))
                 } else {
                     None
@@ -899,17 +1104,39 @@ pub fn retrieve_with_query_embedding(
 
         // 1. Direct Section-node PPR mass.
         let notes = snapshot.notes();
+        let note_count = notes.len() as u32;
+        let directly_seeded_notes: HashSet<u32> = ppr_seeds
+            .iter()
+            .filter(|seed| {
+                seed.node_id < note_count
+                    && seed.weight.is_finite()
+                    && seed.weight > 0.0
+                    && ppr.seeded_note_indices.contains(&seed.node_id)
+            })
+            .map(|seed| seed.node_id)
+            .collect();
         for (sec_idx, &mass) in ppr.section_scores.iter().enumerate() {
             if mass <= 0.0 {
                 continue;
             }
+            let sec_node_id = note_count + sec_idx as u32;
             let sec = &snapshot.sections()[sec_idx];
+            if ppr.seeded_section_nodes.contains(&sec_node_id)
+                || directly_seeded_notes.contains(&sec.note_idx)
+            {
+                continue;
+            }
             let note = &notes[sec.note_idx as usize];
             if !matches_path_prefix(&note.path, request.path_prefix.as_deref()) {
                 continue;
             }
-            if let Some(chunk) = find_chunk_for_section(&chunks_by_note, &note.path, &sec.section_id)
-            {
+            if let Some(chunk) = find_chunk_for_section(
+                &chunks_by_note,
+                &note.path,
+                &sec.section_id,
+                sec.start_line,
+                sec.end_line,
+            ) {
                 let addr = chunk.address.clone();
                 candidates
                     .entry(addr.clone())
@@ -1141,6 +1368,13 @@ fn finalize_recommend_hits(
             excluded_sections.insert((path, sel));
         }
     }
+    // Note paths that have at least one seeded/excluded section (used to suppress
+    // whole-note collapsed chunks of tiny notes when a section seed like
+    // `notes/tiny.md#1` was passed).
+    let excluded_section_note_paths: HashSet<String> = excluded_sections
+        .iter()
+        .map(|(path, _)| path.clone())
+        .collect();
 
     // Candidate union: (top 60 RRF) ∪ (top 25 resolved PPR sections).
     scored.sort_by(|a, b| {
@@ -1162,6 +1396,9 @@ fn finalize_recommend_hits(
             return false;
         }
         if excluded_notes.contains(&item.cand.path) {
+            return false;
+        }
+        if item.cand.is_whole_note && excluded_section_note_paths.contains(&item.cand.path) {
             return false;
         }
         if let Some(sid) = item.cand.section_id.as_deref()
@@ -1429,6 +1666,8 @@ fn find_chunk_for_section<'a>(
     chunks_by_note: &'a HashMap<&str, Vec<&'a StoredChunkMeta>>,
     note_path: &str,
     section_id: &str,
+    sec_start_line: usize,
+    sec_end_line: usize,
 ) -> Option<&'a StoredChunkMeta> {
     let chunks = chunks_by_note.get(note_path)?;
     // 1. Exact `section_id` match.
@@ -1440,6 +1679,13 @@ fn find_chunk_for_section<'a>(
     }
     // 2. Whole-note collapse fallback (tiny / bounded single-section note).
     if let Some(found) = chunks.iter().find(|c| c.is_whole_note) {
+        return Some(*found);
+    }
+    // 3. Oversized `#L` / long-preamble chunk fallback: match a chunk whose
+    //    line span overlaps `[sec_start_line, sec_end_line]`.
+    if let Some(found) = chunks.iter().find(|c| {
+        c.section_id.is_none() && c.start_line <= sec_end_line && c.end_line >= sec_start_line
+    }) {
         return Some(*found);
     }
     chunks.first().copied()
@@ -1485,15 +1731,31 @@ fn resolve_note_landing_chunk<'a>(
         return chunk;
     }
 
-    // 2. Else if any section of `n` has direct `ppr[s] > 0.0`, pick `argmax_s ppr[s]`.
+    // 2. Else if a section of `n` has direct `ppr[s]` clearly above sibling
+    //    containment baseline (`max_direct > 1.2 * min_direct` when multiple
+    //    sections have direct PPR, or only one section has direct PPR), pick
+    //    `argmax_s ppr[s]`. Otherwise fall through to Rule 3 so uniform
+    //    downward containment mass never preempts Rule 3.
     let mut best_direct: Option<(&'a StoredChunkMeta, f64)> = None;
+    let mut min_direct = f64::INFINITY;
+    let mut seen_sections: HashSet<&str> = HashSet::new();
     for &chunk in note_chunks {
         let mass = direct_ppr(chunk);
-        if mass > 0.0 && best_direct.is_none_or(|(_, best)| mass > best) {
-            best_direct = Some((chunk, mass));
+        if mass > 0.0 {
+            if let Some(sid) = chunk.section_id.as_deref() {
+                seen_sections.insert(sid);
+            }
+            if mass < min_direct {
+                min_direct = mass;
+            }
+            if best_direct.is_none_or(|(_, best)| mass > best) {
+                best_direct = Some((chunk, mass));
+            }
         }
     }
-    if let Some((chunk, _)) = best_direct {
+    if let Some((chunk, max_direct)) = best_direct
+        && (seen_sections.len() <= 1 || max_direct > 1.2 * min_direct)
+    {
         return chunk;
     }
 
@@ -1607,12 +1869,13 @@ fn file_stem(path: &str) -> String {
 }
 
 /// Extract a clean `<= 180`-char snippet from a chunk's `text_body`, stripping
-/// the leading `# Title > Section` breadcrumb line emitted by `notes_core::chunk_note`.
+/// the leading `# Title > Section` breadcrumb line emitted by `notes_core::chunk_note`
+/// (which joins breadcrumb and body with a single `\n`).
 fn extract_snippet(text_body: &str) -> String {
     let trimmed = text_body.trim();
     let without_breadcrumb = if trimmed.starts_with("# ") {
-        match trimmed.find("\n\n") {
-            Some(pos) => trimmed[pos + 2..].trim(),
+        match trimmed.find('\n') {
+            Some(pos) => trimmed[pos + 1..].trim(),
             None => trimmed,
         }
     } else {
@@ -1642,19 +1905,28 @@ fn extract_snippet(text_body: &str) -> String {
 // Shared Markdown -> NoteIndexInput builder (used by SharedState & tests)
 // ---------------------------------------------------------------------------
 
-/// Build a complete [`NoteIndexInput`] from Markdown `content` and precomputed
-/// chunk embeddings (one vector per chunk emitted by [`notes_core::chunk_note`]).
+/// Pre-chunked note metadata and exact chunk texts ready for embedding and
+/// indexing into [`IndexStore`].
 ///
-/// If `embeddings` is `None` (degraded lexical-only indexing), each chunk gets a
-/// unit fallback vector `[1.0, 0.0, ...]` of length `fallback_dim` so FTS5 and
-/// section metadata remain fully queryable.
-pub fn build_note_index_input(
-    rel_path: &str,
-    content: &str,
-    embeddings: Option<&[Vec<f32>]>,
-    fallback_dim: usize,
-    mtime_ns: i64,
-) -> NoteIndexInput {
+/// Chunking once via [`prepare_note_for_indexing`] guarantees that the texts
+/// passed to the embedding provider are byte-for-byte identical to the
+/// `text_body` values stored in SQLite, even when YAML frontmatter `title`
+/// differs in length from the filename stem and alters split boundaries.
+#[derive(Debug, Clone)]
+pub struct PreparedNoteChunking {
+    pub normalized_path: String,
+    pub folder: String,
+    pub title: String,
+    pub tags: Vec<String>,
+    pub aliases: Vec<String>,
+    pub content_hash: String,
+    pub chunking: notes_core::ChunkingOutput,
+    pub chunk_texts: Vec<String>,
+}
+
+/// Parse YAML frontmatter metadata and chunk `content` once using the resolved
+/// frontmatter `title` (falling back to filename stem).
+pub fn prepare_note_for_indexing(rel_path: &str, content: &str) -> PreparedNoteChunking {
     let normalized_path = normalize_vault_path(rel_path);
     let stem = file_stem(&normalized_path);
     let folder = normalized_path
@@ -1670,8 +1942,50 @@ pub fn build_note_index_input(
         &ChunkConfig::default(),
     );
     let content_hash = content_hash_sha256_12(content.as_bytes());
+    let chunk_texts: Vec<String> = chunking.chunks.iter().map(|c| c.text.clone()).collect();
 
-    let sections: Vec<SectionIndexInput> = chunking
+    PreparedNoteChunking {
+        normalized_path,
+        folder,
+        title,
+        tags,
+        aliases,
+        content_hash,
+        chunking,
+        chunk_texts,
+    }
+}
+
+/// Build a complete [`NoteIndexInput`] from an already-chunked
+/// [`PreparedNoteChunking`] and matching chunk embeddings.
+///
+/// Panics if `embeddings` is `Some(vecs)` and
+/// `vecs.len() != prepared.chunking.chunks.len()` so chunk-to-vector
+/// misalignment can never silently occur.
+///
+/// If `embeddings` is `None` (explicitly disabled lexical-only indexing), each
+/// chunk receives a unit fallback vector `[1.0, 0.0, ...]` of length
+/// `fallback_dim` so FTS5 and section metadata remain fully queryable.
+pub fn build_note_index_input_from_prepared(
+    prepared: &PreparedNoteChunking,
+    content: &str,
+    embeddings: Option<&[Vec<f32>]>,
+    fallback_dim: usize,
+    mtime_ns: i64,
+) -> NoteIndexInput {
+    if let Some(vecs) = embeddings {
+        assert_eq!(
+            vecs.len(),
+            prepared.chunking.chunks.len(),
+            "chunk embedding count mismatch for `{}`: got {} vectors for {} chunks",
+            prepared.normalized_path,
+            vecs.len(),
+            prepared.chunking.chunks.len()
+        );
+    }
+
+    let sections: Vec<SectionIndexInput> = prepared
+        .chunking
         .outline
         .sections
         .iter()
@@ -1691,14 +2005,14 @@ pub fn build_note_index_input(
         v
     };
 
-    let chunks: Vec<ChunkIndexInput> = chunking
+    let chunks: Vec<ChunkIndexInput> = prepared
+        .chunking
         .chunks
         .iter()
         .enumerate()
         .map(|(idx, chunk)| {
             let embedding = embeddings
-                .and_then(|vecs| vecs.get(idx))
-                .cloned()
+                .map(|vecs| vecs[idx].clone())
                 .unwrap_or_else(|| unit_fallback(fallback_dim));
             ChunkIndexInput {
                 chunk_idx: chunk.chunk_index,
@@ -1709,7 +2023,7 @@ pub fn build_note_index_input(
                 section_tokens: chunk.section_tokens,
                 is_whole_note: chunk.is_whole_note,
                 address: chunk.address.clone(),
-                content_hash: content_hash.clone(),
+                content_hash: prepared.content_hash.clone(),
                 chunk_hash: content_hash_sha256_12(chunk.text.as_bytes()),
                 text_body: chunk.text.clone(),
                 embedding,
@@ -1721,12 +2035,13 @@ pub fn build_note_index_input(
     let links: Vec<SectionLinkInput> = located_links
         .into_iter()
         .filter_map(|link| {
-            let source_section_id = chunking
+            let source_section_id = prepared
+                .chunking
                 .outline
                 .sections
                 .iter()
                 .find(|s| link.line >= s.start_line && link.line <= s.end_line)
-                .or_else(|| chunking.outline.sections.first())?
+                .or_else(|| prepared.chunking.outline.sections.first())?
                 .id
                 .clone();
             Some(SectionLinkInput {
@@ -1741,14 +2056,14 @@ pub fn build_note_index_input(
         .collect();
 
     NoteIndexInput {
-        path: normalized_path,
-        title,
-        folder,
-        tags,
-        aliases,
-        content_hash,
-        note_tokens: chunking.outline.note_tokens,
-        outline_sections: chunking.outline.heading_count,
+        path: prepared.normalized_path.clone(),
+        title: prepared.title.clone(),
+        folder: prepared.folder.clone(),
+        tags: prepared.tags.clone(),
+        aliases: prepared.aliases.clone(),
+        content_hash: prepared.content_hash.clone(),
+        note_tokens: prepared.chunking.outline.note_tokens,
+        outline_sections: prepared.chunking.outline.heading_count,
         mtime_ns,
         size_bytes: content.len() as u64,
         indexed_at: unix_now_secs(),
@@ -1756,6 +2071,23 @@ pub fn build_note_index_input(
         chunks,
         links,
     }
+}
+
+/// Build a complete [`NoteIndexInput`] from Markdown `content` and precomputed
+/// chunk embeddings (one vector per chunk emitted by [`prepare_note_for_indexing`]).
+///
+/// If `embeddings` is `None` (degraded lexical-only indexing), each chunk gets a
+/// unit fallback vector `[1.0, 0.0, ...]` of length `fallback_dim` so FTS5 and
+/// section metadata remain fully queryable.
+pub fn build_note_index_input(
+    rel_path: &str,
+    content: &str,
+    embeddings: Option<&[Vec<f32>]>,
+    fallback_dim: usize,
+    mtime_ns: i64,
+) -> NoteIndexInput {
+    let prepared = prepare_note_for_indexing(rel_path, content);
+    build_note_index_input_from_prepared(&prepared, content, embeddings, fallback_dim, mtime_ns)
 }
 
 fn extract_frontmatter_metadata(content: &str, fallback_title: &str) -> (String, Vec<String>, Vec<String>) {
@@ -1934,14 +2266,20 @@ mod tests {
             let stem = file_stem(rel_path);
             graph.update_note_content(&stem, PathBuf::from(rel_path), content);
 
-            let chunking = chunk_note(rel_path, None, content, &ChunkConfig::default());
-            let chunk_texts: Vec<&str> = chunking.chunks.iter().map(|c| c.text.as_str()).collect();
+            let prepared = prepare_note_for_indexing(rel_path, content);
+            let chunk_texts: Vec<&str> = prepared.chunk_texts.iter().map(String::as_str).collect();
             let vecs = if chunk_texts.is_empty() {
                 Vec::new()
             } else {
                 provider.embed_documents(&chunk_texts).await.unwrap()
             };
-            let input = build_note_index_input(rel_path, content, Some(&vecs), provider.dim(), 100);
+            let input = build_note_index_input_from_prepared(
+                &prepared,
+                content,
+                Some(&vecs),
+                provider.dim(),
+                100,
+            );
             store.upsert_note(&input).unwrap();
         }
 
@@ -1967,18 +2305,21 @@ mod tests {
         assert!((calibrate_graph(0.05) - 0.5).abs() < 1e-6);
         assert_eq!(calibrate_graph(0.0), 0.0);
 
-        // Weighted Noisy-OR: 1 - (1 - 0.85*s_lex)*(1 - 0.80*s_sem_cal)*(1 - 0.45*s_graph)
+        // Weighted Noisy-OR: 1 - (1 - 0.85*s_sem_cal)*(1 - 0.80*s_lex)*(1 - 0.45*s_graph)
+        assert!((ALPHA_SEM - 0.85).abs() < 1e-12);
+        assert!((ALPHA_LEX - 0.80).abs() < 1e-12);
+        assert!((ALPHA_GRAPH - 0.45).abs() < 1e-12);
         let lex_only = calibrated_confidence(1.0, 0.0, 0.0);
-        assert!((lex_only - 0.85).abs() < 1e-12);
+        assert!((lex_only - 0.80).abs() < 1e-12);
         let sem_only = calibrated_confidence(0.0, 1.0, 0.0);
-        assert!((sem_only - 0.80).abs() < 1e-12);
+        assert!((sem_only - 0.85).abs() < 1e-12);
         let graph_only = calibrated_confidence(0.0, 0.0, 1.0);
         assert!((graph_only - 0.45).abs() < 1e-12);
         // Graph-only max (0.45) is strictly below DEFAULT_RECOMMEND_MIN_SCORE (0.55)
         assert!(graph_only < DEFAULT_RECOMMEND_MIN_SCORE);
 
         let combined = calibrated_confidence(0.6, 0.5, 0.4);
-        let expected = 1.0 - (1.0 - 0.85 * 0.6) * (1.0 - 0.80 * 0.5) * (1.0 - 0.45 * 0.4);
+        let expected = 1.0 - (1.0 - 0.80 * 0.6) * (1.0 - 0.85 * 0.5) * (1.0 - 0.45 * 0.4);
         assert!((combined - expected).abs() < 1e-12);
 
         // Pre-registered RRF: k = 60.0, w_lex = 1.0, w_sem = 1.0, w_graph = 0.6
@@ -2000,7 +2341,7 @@ mod tests {
             (
                 "plans/target.md",
                 &format!(
-                    "# Overview\n\n{padding}\n\n## Deep Target\n\nDownstream graph architecture notes linked from PPR.\n\n## Appendix\n\nOther unrelated notes.\n"
+                    "# Overview\n\n{padding}\n\n## Deep Target\n\nDownstream architecture notes referenced by the traversal design.\n\n## Appendix\n\nOther unrelated notes.\n"
                 )[..],
             ),
             (
@@ -2032,15 +2373,29 @@ mod tests {
         assert!(!resp.results[0].is_whole_note);
         assert_eq!(resp.results[0].content_hash.len(), 12);
         assert!(resp.results[0].signals.is_some());
+        assert!(
+            resp.results[0].graph.abs() < 1e-12,
+            "auto-seeded source section must not receive self-teleport PPR mass"
+        );
 
         // Linked target section `plans/target.md#1.1` should receive graph boost via auto-seeded PPR
         let target_hit = resp
             .results
             .iter()
-            .find(|h| h.path == "plans/target.md")
-            .expect("auto-seeded PPR should surface linked neighbor");
+            .find(|h| h.address == "notes:plans/target.md#1.1")
+            .expect("auto-seeded PPR should surface linked neighbor section");
         assert_eq!(target_hit.section_id.as_deref(), Some("1.1"));
         assert!(target_hit.graph > 0.0);
+        if let Some(sibling_hit) = resp
+            .results
+            .iter()
+            .find(|h| h.address == "notes:plans/target.md#1")
+        {
+            assert!(
+                target_hit.graph > sibling_hit.graph,
+                "directly linked section #1.1 should have higher graph PPR than sibling #1"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2049,7 +2404,7 @@ mod tests {
         // then verify single-token offline lexical-only `recommend` behavior at B_0.5 = 15.0:
         // - With a linked seed neighbor (lexical + graph), it clears default tau = 0.55.
         // - Without seeds (pure 1-term SQLite BM25F, bounded by 2.2 * IDF), it ranks #1
-        //   under a lowered floor (`min_score = 0.30`) and matches `0.85 * s_lex` exactly.
+        //   under a lowered floor (`min_score = 0.30`) and matches `0.80 * s_lex` exactly.
         let mut owned_notes: Vec<(String, String)> = Vec::with_capacity(125);
         for i in 0..120 {
             owned_notes.push((
@@ -2326,5 +2681,366 @@ mod tests {
         );
         assert_eq!(resp.results.len(), 1);
         assert_eq!(resp.results[0].path, "plans/fts.md");
+    }
+
+    /// Blocker #2 regression test: an isolated note with zero wiki-links and
+    /// borderline `s_sem_cal = 0.51` (`cos = 0.7275`) must get `graph == 0.0`
+    /// (no self-teleport PPR inflation) and stay strictly below `tau = 0.55`.
+    #[tokio::test]
+    async fn test_isolated_note_gets_zero_graph_no_self_teleport_inflation() {
+        let dir = tempfile::tempdir().unwrap();
+        let index_dir = dir.path().join("index");
+        let meta = IndexMeta::v2(
+            dir.path().to_string_lossy(),
+            "manual",
+            "manual-2d",
+            "manual-fp",
+            2,
+            1,
+            1,
+        );
+        let mut store = IndexStore::open(&index_dir, &meta).unwrap();
+        let mut graph = GraphIndex::new();
+
+        // Isolated note with zero outgoing/incoming wiki-links.
+        let content = "# Isolated Topic\n\nCompletely unlinked standalone memo about orbital mechanics.\n";
+        graph.update_note_content("isolated", PathBuf::from("notes/isolated.md"), content);
+
+        let prepared = prepare_note_for_indexing("notes/isolated.md", content);
+        // Unit vector along +x: [1.0, 0.0].
+        let doc_vecs = vec![vec![1.0f32, 0.0f32]; prepared.chunking.chunks.len()];
+        let input = build_note_index_input_from_prepared(
+            &prepared,
+            content,
+            Some(&doc_vecs),
+            2,
+            100,
+        );
+        store.upsert_note(&input).unwrap();
+        let snapshot = graph.snapshot();
+
+        // Query vector with exact cosine = 0.7275 -> s_sem_cal = (0.7275 - 0.60) / 0.25 = 0.51
+        // (> AUTO_SEED_THRESHOLD = 0.45, so Pass 1 auto-seeds this section).
+        let cos = 0.7275f32;
+        let q_vec = [cos, (1.0 - cos * cos).sqrt()];
+
+        // Query text does not match lexical FTS5 terms -> pure semantic s_sem_cal = 0.51.
+        let mut search_req = RetrievalRequest::for_search("zzz_no_lexical_match_token");
+        search_req.debug = true;
+        let search_resp = retrieve_with_query_embedding(
+            &store,
+            &snapshot,
+            Some(&q_vec),
+            None,
+            &search_req,
+        )
+        .unwrap()
+        .into_search_response();
+
+        assert_eq!(search_resp.results.len(), 1);
+        let hit = &search_resp.results[0];
+        assert_eq!(hit.path, "notes/isolated.md");
+        assert!(
+            hit.graph.abs() < 1e-12,
+            "isolated auto-seeded note must have graph == 0.0, got {}",
+            hit.graph
+        );
+        // True confidence: 0.85 * 0.51 = 0.4335 < 0.55.
+        assert!(
+            hit.score < DEFAULT_RECOMMEND_MIN_SCORE,
+            "isolated note with s_sem_cal=0.51 must stay below tau=0.55, got {}",
+            hit.score
+        );
+
+        // Recommend at default tau = 0.55 must suppress this isolated borderline note.
+        let rec_req = RetrievalRequest::for_recommend("zzz_no_lexical_match_token");
+        let rec_resp = retrieve_with_query_embedding(
+            &store,
+            &snapshot,
+            Some(&q_vec),
+            None,
+            &rec_req,
+        )
+        .unwrap()
+        .into_recommend_response();
+        assert!(
+            rec_resp.results.is_empty(),
+            "isolated borderline note must not bypass tau=0.55 via self-teleport PPR"
+        );
+    }
+
+    /// Blocker #3 regression test: when YAML frontmatter `title` is substantially
+    /// longer than the filename stem (shifting split boundaries / chunk count),
+    /// `prepare_note_for_indexing` + `build_note_index_input_from_prepared` keep
+    /// chunk texts and embeddings aligned 1:1.
+    #[test]
+    fn test_frontmatter_title_chunking_keeps_embeddings_aligned_1_to_1() {
+        let long_title = "Comprehensive Architectural Specification for Distributed Multi-Region Consensus and Recovery ".repeat(4);
+        // Craft a section whose size sits near a chunk split boundary so a long
+        // breadcrumb changes split boundaries compared to `title: None`.
+        let para = "Distributed consensus requires careful quorum intersection and durable write-ahead logging across replicas. ".repeat(18);
+        let content = format!(
+            "---\ntitle: \"{long_title}\"\n---\n\n# Overview\n\n{para}\n\n{para}\n\n{para}\n\n{para}\n"
+        );
+
+        let without_fm = chunk_note("a.md", None, &content, &ChunkConfig::default());
+        let prepared = prepare_note_for_indexing("a.md", &content);
+
+        // Breadcrumbs must reflect the frontmatter title, not the bare stem `"a"`.
+        assert!(
+            prepared
+                .chunk_texts
+                .iter()
+                .all(|t| t.starts_with(&format!("# {}", prepared.title))),
+            "prepared chunk texts must use frontmatter title in breadcrumb"
+        );
+        assert_ne!(
+            prepared.chunk_texts[0], without_fm.chunks[0].text,
+            "frontmatter title must produce distinct chunk text from filename stem"
+        );
+
+        // Assign distinct unit vectors per prepared chunk and verify 1:1 parity.
+        let vecs: Vec<Vec<f32>> = (0..prepared.chunk_texts.len())
+            .map(|i| {
+                let mut v = vec![0.0f32; 8];
+                v[i % 8] = 1.0;
+                v
+            })
+            .collect();
+        let input = build_note_index_input_from_prepared(&prepared, &content, Some(&vecs), 8, 123);
+        assert_eq!(input.chunks.len(), prepared.chunk_texts.len());
+        for (idx, chunk) in input.chunks.iter().enumerate() {
+            assert_eq!(chunk.text_body, prepared.chunk_texts[idx]);
+            assert_eq!(chunk.embedding, vecs[idx]);
+        }
+    }
+
+    /// Cleanup #2 unit test: single-file `include_folders` opt-in parity
+    /// (`include_folders: ["archive/old.md"]`) in both `is_path_excluded` and
+    /// `GraphSnapshot::allowed_mask`.
+    #[test]
+    fn test_single_file_include_folders_opt_in_parity() {
+        let excluded = vec!["archive/".to_string(), "private/".to_string()];
+        let include = vec!["archive/old.md".to_string()];
+
+        assert!(
+            !is_path_excluded("archive/old.md", &excluded, &include),
+            "single-file opt-in must un-exclude archive/old.md"
+        );
+        assert!(
+            is_path_excluded("archive/other.md", &excluded, &include),
+            "sibling archive/other.md must remain excluded"
+        );
+        assert!(
+            is_path_excluded("archive/old.md.bak", &excluded, &include),
+            "prefix collision archive/old.md.bak must remain excluded"
+        );
+
+        let mut graph = GraphIndex::new();
+        graph.update_note_content("old", PathBuf::from("archive/old.md"), "# Old\n\nBody.\n");
+        graph.update_note_content(
+            "other",
+            PathBuf::from("archive/other.md"),
+            "# Other\n\nBody.\n",
+        );
+        let snapshot = graph.snapshot();
+        let (allowed, _) = snapshot.build_allowed_mask(&excluded, &include);
+
+        let old_idx = snapshot
+            .notes()
+            .iter()
+            .position(|n| n.path == "archive/old.md")
+            .unwrap();
+        let other_idx = snapshot
+            .notes()
+            .iter()
+            .position(|n| n.path == "archive/other.md")
+            .unwrap();
+        assert!(allowed[old_idx], "GraphSnapshot must allow single-file opt-in");
+        assert!(
+            !allowed[other_idx],
+            "GraphSnapshot must keep sibling excluded"
+        );
+    }
+
+    /// Cleanup #4 unit test: Step 5 `resolve_note_landing_chunk` Rule 2 does not
+    /// preempt Rule 3 under uniform downward containment PPR across sections.
+    #[test]
+    fn test_resolve_note_landing_chunk_rule3_reachable_under_uniform_containment() {
+        // Multi-section note with a >600-tok preamble and heading section "1".
+        let long_preamble = "preamble filler words for token count ".repeat(140);
+        let content = format!("{long_preamble}\n\n# First Heading\n\nSection one body.\n");
+
+        let mut graph = GraphIndex::new();
+        graph.update_note_content("target", PathBuf::from("plans/target.md"), &content);
+        let snapshot = graph.snapshot();
+        let note_idx = snapshot
+            .notes()
+            .iter()
+            .position(|n| n.path == "plans/target.md")
+            .unwrap() as u32;
+
+        let chunks = [
+            StoredChunkMeta {
+                chunk_id: 1,
+                note_path: "plans/target.md".to_string(),
+                title: "target".to_string(),
+                folder: "plans/".to_string(),
+                chunk_idx: 0,
+                section_id: Some("preamble".to_string()),
+                section_path: None,
+                start_line: 1,
+                end_line: 2,
+                section_tokens: 750, // > 600-tok preamble threshold
+                is_whole_note: false,
+                address: "notes:plans/target.md#preamble".to_string(),
+                content_hash: "h".to_string(),
+                text_body: long_preamble,
+            },
+            StoredChunkMeta {
+                chunk_id: 2,
+                note_path: "plans/target.md".to_string(),
+                title: "target".to_string(),
+                folder: "plans/".to_string(),
+                chunk_idx: 1,
+                section_id: Some("1".to_string()),
+                section_path: Some("First Heading".to_string()),
+                start_line: 4,
+                end_line: 6,
+                section_tokens: 20,
+                is_whole_note: false,
+                address: "notes:plans/target.md#1".to_string(),
+                content_hash: "h".to_string(),
+                text_body: "# target > First Heading\nSection one body.".to_string(),
+            },
+        ];
+        let chunk_refs: Vec<&StoredChunkMeta> = chunks.iter().collect();
+        let candidates = HashMap::new();
+
+        // Case A: uniform downward containment mass across both sections ->
+        // Rule 2 must NOT preempt Rule 3, so Rule 3 skips the >600-tok preamble
+        // and lands on section "1".
+        let uniform_scores = vec![0.02f32; snapshot.section_count()];
+        let landed_uniform = resolve_note_landing_chunk(
+            note_idx,
+            &snapshot,
+            &uniform_scores,
+            &chunk_refs,
+            &candidates,
+        );
+        assert_eq!(landed_uniform.section_id.as_deref(), Some("1"));
+
+        // Case B: direct link boosts preamble well above sibling baseline (> 1.2x) ->
+        // Rule 2 wins and picks preamble.
+        let mut boosted_scores = vec![0.02f32; snapshot.section_count()];
+        let preamble_sec_idx = snapshot
+            .section_node_id(note_idx, "preamble")
+            .unwrap() as usize
+            - snapshot.note_count();
+        boosted_scores[preamble_sec_idx] = 0.10;
+        let landed_boosted = resolve_note_landing_chunk(
+            note_idx,
+            &snapshot,
+            &boosted_scores,
+            &chunk_refs,
+            &candidates,
+        );
+        assert_eq!(landed_boosted.section_id.as_deref(), Some("preamble"));
+    }
+
+    /// Cleanup #5 unit test: `find_chunk_for_section` matches overlapping `#L`
+    /// chunks when `section_id` is `None` instead of falling back to `chunks.first()`.
+    #[test]
+    fn test_find_chunk_for_section_matches_oversized_line_span() {
+        let chunks = [
+            StoredChunkMeta {
+                chunk_id: 1,
+                note_path: "plans/big.md".to_string(),
+                title: "big".to_string(),
+                folder: "plans/".to_string(),
+                chunk_idx: 0,
+                section_id: None,
+                section_path: None,
+                start_line: 1,
+                end_line: 50,
+                section_tokens: 4500,
+                is_whole_note: false,
+                address: "notes:plans/big.md#L1-50".to_string(),
+                content_hash: "h".to_string(),
+                text_body: "top".to_string(),
+            },
+            StoredChunkMeta {
+                chunk_id: 2,
+                note_path: "plans/big.md".to_string(),
+                title: "big".to_string(),
+                folder: "plans/".to_string(),
+                chunk_idx: 1,
+                section_id: None,
+                section_path: Some("Deep Section".to_string()),
+                start_line: 120,
+                end_line: 180,
+                section_tokens: 4500,
+                is_whole_note: false,
+                address: "notes:plans/big.md#L120-180".to_string(),
+                content_hash: "h".to_string(),
+                text_body: "deep".to_string(),
+            },
+        ];
+        let mut by_note: HashMap<&str, Vec<&StoredChunkMeta>> = HashMap::new();
+        by_note.insert("plans/big.md", chunks.iter().collect());
+
+        let found = find_chunk_for_section(&by_note, "plans/big.md", "2.1", 130, 170).unwrap();
+        assert_eq!(found.address, "notes:plans/big.md#L120-180");
+    }
+
+    /// Cleanup #6 unit test: `extract_snippet` strips the single-newline
+    /// `# Title > Section` breadcrumb without discarding the first paragraph.
+    #[test]
+    fn test_extract_snippet_strips_single_newline_breadcrumb() {
+        let single_para = "# My Title > Section A\nFirst paragraph with key details.";
+        assert_eq!(
+            extract_snippet(single_para),
+            "First paragraph with key details."
+        );
+
+        let multi_para = "# My Title > Section A\nFirst paragraph stays.\n\nSecond paragraph too.";
+        assert_eq!(
+            extract_snippet(multi_para),
+            "First paragraph stays. Second paragraph too."
+        );
+    }
+
+    /// Cleanup #8 unit test: tiny-note section seed (`notes/tiny.md#1`) must
+    /// exclude the tiny note's collapsed whole-note chunk from `recommend`.
+    #[tokio::test]
+    async fn test_recommend_excludes_tiny_note_when_section_seed_given() {
+        let notes = [
+            (
+                "notes/tiny.md",
+                "# Tiny Note\n\nShort pagerank graph note linking to [[notes/neighbor]].\n",
+            ),
+            (
+                "notes/neighbor.md",
+                "# Neighbor\n\nDetailed pagerank graph reference.\n",
+            ),
+        ];
+        let (_dir, store, snapshot, embeddings) = build_test_env(&notes).await;
+
+        let mut req = RetrievalRequest::for_recommend("pagerank graph");
+        req.seeds = vec!["notes/tiny.md#1".to_string()];
+        req.min_score = Some(0.20);
+        let resp = retrieve(&store, snapshot, Some(&embeddings), &req)
+            .await
+            .unwrap()
+            .into_recommend_response();
+
+        assert!(
+            !resp.results.iter().any(|h| h.path == "notes/tiny.md"),
+            "tiny note seeded via `notes/tiny.md#1` must not appear in recommend results"
+        );
+        assert!(
+            resp.results.iter().any(|h| h.path == "notes/neighbor.md"),
+            "neighbor note should still be recommended"
+        );
     }
 }

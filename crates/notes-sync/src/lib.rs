@@ -33,9 +33,8 @@ use config::NOTES_XDG_ENV_PREFIX;
 pub use config::{Config, DEFAULT_EXCLUDED_FOLDERS, EmbeddingConfig, EmbeddingProviderKind, SearchConfig};
 use embeddings::EmbeddingManager;
 use graph::GraphIndex;
-use index::{IndexMeta, IndexStore, vault_index_dir};
+use index::{IndexHandle, IndexMeta, IndexStore, vault_index_dir};
 use storage::FileStorage;
-use tokio::sync::Mutex;
 use watcher::VaultWatcher;
 
 /// Parameters for the GetNoteInfo tool
@@ -223,7 +222,7 @@ pub struct SharedState {
     config: Arc<Config>,
     graph: Arc<RwLock<GraphIndex>>,
     embeddings: Arc<EmbeddingManager>,
-    index: Arc<Mutex<IndexStore>>,
+    index: IndexHandle,
     storage: Arc<FileStorage>,
     /// File watcher handle - kept alive for the lifetime of the shared state.
     #[allow(dead_code)]
@@ -247,9 +246,15 @@ fn open_vault_index_store(
         .to_string();
     let provider = embeddings.provider();
     let dim = provider.dim().max(1);
-    let fingerprint = provider
-        .model_fingerprint()
-        .unwrap_or_else(|| format!("{}:{}", provider.provider_id(), provider.model_id()));
+    let fingerprint = provider.model_fingerprint().unwrap_or_else(|| {
+        format!(
+            "{}:{}:max_tokens={}:dim={}",
+            provider.provider_id(),
+            provider.model_id(),
+            provider.max_tokens(),
+            dim
+        )
+    });
     let meta = IndexMeta::v2(
         canonical_vault,
         provider.provider_id(),
@@ -278,10 +283,20 @@ impl SharedState {
             &config.embeddings,
         ));
 
-        // Open per-vault SQLite v2 index store (`0700`/`0600`)
-        let index = Arc::new(Mutex::new(open_vault_index_store(&config, &embeddings)?));
+        // Open per-vault SQLite v2 index store (`0700`/`0600`) off the async
+        // worker thread (`flock` + WAL DDL).
+        let config_for_open = config.clone();
+        let embeddings_for_open = Arc::clone(&embeddings);
+        let opened_store = tokio::task::spawn_blocking(move || {
+            open_vault_index_store(&config_for_open, &embeddings_for_open)
+        })
+        .await??;
+        let index = IndexHandle::new(opened_store);
 
-        // Spawn background task to populate the SQLite v2 section index
+        // Claim the single-flight indexing lock BEFORE spawning so any
+        // concurrent `search`/`recommend` call arriving right after startup
+        // sees indexing is in progress and never launches a duplicate pass.
+        let indexing_guard = index.lock_indexing().await;
         {
             let graph_clone = graph.clone();
             let embeddings_clone = embeddings.clone();
@@ -300,11 +315,12 @@ impl SharedState {
                         "Preloading v2 section index for {} notes in background...",
                         paths.len()
                     );
-                    tools::search::index_vault_into_store(
+                    tools::search::index_vault_into_store_with_guard(
                         &vault_path,
                         &paths,
                         &index_clone,
                         &embeddings_clone,
+                        indexing_guard,
                     )
                     .await;
                     tracing::info!("v2 section index preload complete");
@@ -380,7 +396,7 @@ impl MemoryServer {
         &self.shared.embeddings
     }
 
-    fn index(&self) -> &Arc<Mutex<IndexStore>> {
+    fn index(&self) -> &IndexHandle {
         &self.shared.index
     }
 
@@ -732,7 +748,7 @@ mod tests {
             config: std::sync::Arc::new(super::Config::new(&vault_path.to_string_lossy())),
             graph: std::sync::Arc::new(tokio::sync::RwLock::new(super::GraphIndex::new())),
             embeddings,
-            index: std::sync::Arc::new(tokio::sync::Mutex::new(store)),
+            index: super::IndexHandle::new(store),
             storage: std::sync::Arc::new(super::FileStorage::new(vault_path.to_path_buf())),
             watcher: None,
         };
@@ -1141,6 +1157,85 @@ mod tests {
         assert!(
             recommend_required.is_empty(),
             "all RecommendParams fields should be optional, got: {recommend_required:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_memory_server_search_and_recommend_handlers() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        tokio::fs::create_dir_all(vault.join("plans")).await.unwrap();
+        tokio::fs::write(
+            vault.join("plans/alpha.md"),
+            "# Alpha\n\nUnified hybrid search linking to [[plans/beta]].\n",
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(
+            vault.join("plans/beta.md"),
+            "# Beta\n\nTarget note about unified hybrid search and PPR.\n",
+        )
+        .await
+        .unwrap();
+
+        let config = super::Config {
+            vault_path: vault.clone(),
+            vault_name: "test-vault".to_string(),
+            embeddings: super::EmbeddingConfig {
+                provider: super::EmbeddingProviderKind::Disabled,
+                ..super::EmbeddingConfig::default()
+            },
+            search: super::SearchConfig::default(),
+        };
+
+        let server = super::MemoryServer::new(config).await.unwrap();
+        server.index().wait_for_indexing().await;
+
+        let search_res = server
+            .search(rmcp::handler::server::wrapper::Parameters(super::SearchParams {
+                query: "unified hybrid search".to_string(),
+                limit: Some(5),
+                include_folders: Vec::new(),
+                path_prefix: None,
+                debug: false,
+            }))
+            .await
+            .unwrap();
+        let search_json = search_res
+            .structured_content
+            .as_ref()
+            .expect("search structuredContent");
+        assert_eq!(search_json["schema_version"], 2);
+        assert_eq!(search_json["mode"], "degraded_lexical");
+        assert!(!search_json["results"].as_array().unwrap().is_empty());
+
+        let rec_res = server
+            .recommend(rmcp::handler::server::wrapper::Parameters(super::RecommendParams {
+                query: "unified hybrid search".to_string(),
+                context_text: None,
+                seeds: vec!["plans/alpha.md".to_string()],
+                exclude: Vec::new(),
+                exclude_sections: Vec::new(),
+                limit: Some(5),
+                include_folders: Vec::new(),
+                min_score: Some(0.20),
+                debug: false,
+            }))
+            .await
+            .unwrap();
+        let rec_json = rec_res
+            .structured_content
+            .as_ref()
+            .expect("recommend structuredContent");
+        assert_eq!(rec_json["schema_version"], 2);
+        let rec_results = rec_json["results"].as_array().unwrap();
+        assert!(
+            !rec_results.iter().any(|r| r["path"] == "plans/alpha.md"),
+            "seed note must be excluded from MemoryServer::recommend"
+        );
+        assert!(
+            rec_results.iter().any(|r| r["path"] == "plans/beta.md"),
+            "linked target note should be recommended by MemoryServer::recommend"
         );
     }
 }

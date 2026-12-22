@@ -6,28 +6,33 @@
 //!   `content` (calibrated confidence `0.87`, never `1%–3% relevant`).
 //! - `recommend` returns `CallToolResult::structured` (`schema_version: 2`).
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
-use notes_core::{ChunkConfig, chunk_note};
 use rmcp::model::{CallToolResult, Content, ErrorData};
 use tokio::fs;
-use tokio::sync::Mutex;
+use tokio::sync::OwnedMutexGuard;
 
 use crate::config::SearchConfig;
 use crate::embeddings::EmbeddingManager;
 use crate::graph::GraphSnapshot;
 use crate::index::query::{
-    DEFAULT_RECOMMEND_LIMIT, DEFAULT_SEARCH_LIMIT, MAX_RECOMMEND_LIMIT, MAX_SEARCH_LIMIT,
-    NotesSearchResponse, RetrievalKind, RetrievalMode, RetrievalRequest, build_note_index_input,
-    encode_query_embedding_or_degrade, retrieve_with_query_embedding,
+    DEFAULT_RECOMMEND_LIMIT, DEFAULT_SEARCH_LIMIT, IndexHandle, MAX_RECOMMEND_LIMIT,
+    MAX_SEARCH_LIMIT, NotesSearchResponse, RetrievalKind, RetrievalMode, RetrievalRequest,
+    build_note_index_input_from_prepared, encode_query_embedding_or_degrade, parse_query_links,
+    prepare_note_for_indexing,
 };
-use crate::index::store::{IndexStore, NoteIndexInput};
+use crate::index::store::{NoteIndexInput, StoredNoteStat};
 
 /// Maximum number of chunks sent per embedding provider batch during on-demand
 /// vault indexing.
 const INDEX_EMBED_BATCH_SIZE: usize = 32;
+
+/// Number of notes committed per incremental SQLite upsert batch during
+/// background/initial vault indexing so notes become searchable promptly.
+const INDEX_UPSERT_BATCH_SIZE: usize = 16;
 
 /// Execute the v2 `search` MCP tool.
 ///
@@ -36,7 +41,7 @@ const INDEX_EMBED_BATCH_SIZE: usize = 32;
 pub async fn execute(
     vault_path: &Path,
     snapshot: Arc<GraphSnapshot>,
-    store: &Mutex<IndexStore>,
+    store: &IndexHandle,
     embeddings: &EmbeddingManager,
     search_config: &SearchConfig,
     params: &crate::SearchParams,
@@ -76,18 +81,12 @@ pub async fn execute(
     let (query_embedding, degraded_reason) =
         encode_query_embedding_or_degrade(Some(embeddings), &request).await;
 
-    // Run synchronous SQLite FTS5 + cosine + 2-tier PPR + RRF under a short lock.
-    let outcome = {
-        let store_guard = store.lock().await;
-        retrieve_with_query_embedding(
-            &store_guard,
-            &snapshot,
-            query_embedding.as_deref(),
-            degraded_reason,
-            &request,
-        )
-        .map_err(|e| ErrorData::internal_error(format!("Search retrieval failed: {e}"), None))?
-    };
+    // Run synchronous SQLite FTS5 + cached cosine + 2-tier PPR + RRF off the
+    // Tokio async worker thread via `spawn_blocking`.
+    let outcome = store
+        .retrieve_with_query_embedding(snapshot, query_embedding, degraded_reason, request)
+        .await
+        .map_err(|e| ErrorData::internal_error(format!("Search retrieval failed: {e}"), None))?;
 
     let response = outcome.into_search_response();
 
@@ -118,7 +117,7 @@ pub async fn execute(
 pub async fn recommend(
     vault_path: &Path,
     snapshot: Arc<GraphSnapshot>,
-    store: &Mutex<IndexStore>,
+    store: &IndexHandle,
     embeddings: &EmbeddingManager,
     search_config: &SearchConfig,
     params: &crate::RecommendParams,
@@ -143,7 +142,17 @@ pub async fn recommend(
 
     ensure_store_populated(vault_path, &snapshot, store, embeddings).await;
 
-    let min_score = params.min_score.map(|v| f64::from(v).clamp(0.0, 1.0));
+    // Honor `SearchConfig::recommend_min_score` when `params.min_score` is `None`
+    // for non-seed-only calls, while keeping `SEED_ONLY_RECOMMEND_MIN_SCORE = 0.35`
+    // for empty-query seed-only calls.
+    let (wiki_refs, remaining_text) = parse_query_links(&combined_query);
+    let is_seed_only =
+        remaining_text.trim().is_empty() && (!params.seeds.is_empty() || !wiki_refs.is_empty());
+    let min_score = match params.min_score {
+        Some(v) => Some(f64::from(v).clamp(0.0, 1.0)),
+        None if is_seed_only => None,
+        None => Some(f64::from(search_config.recommend_min_score).clamp(0.0, 1.0)),
+    };
 
     let request = RetrievalRequest {
         kind: RetrievalKind::Recommend,
@@ -163,17 +172,10 @@ pub async fn recommend(
     let (query_embedding, degraded_reason) =
         encode_query_embedding_or_degrade(Some(embeddings), &request).await;
 
-    let outcome = {
-        let store_guard = store.lock().await;
-        retrieve_with_query_embedding(
-            &store_guard,
-            &snapshot,
-            query_embedding.as_deref(),
-            degraded_reason,
-            &request,
-        )
-        .map_err(|e| ErrorData::internal_error(format!("Recommend retrieval failed: {e}"), None))?
-    };
+    let outcome = store
+        .retrieve_with_query_embedding(snapshot, query_embedding, degraded_reason, request)
+        .await
+        .map_err(|e| ErrorData::internal_error(format!("Recommend retrieval failed: {e}"), None))?;
 
     let response = outcome.into_recommend_response();
 
@@ -190,26 +192,64 @@ pub async fn recommend(
     Ok(CallToolResult::structured(json))
 }
 
-/// Populate `store` from `paths` on disk, chunking with `notes_core::chunk_note`
-/// and embedding chunks via `embeddings` (gracefully falling back to unit
-/// vectors if embeddings are disabled or fail, so FTS5 + graph still work).
+/// Populate `store` incrementally from `paths` on disk, chunking each note once
+/// with its resolved YAML frontmatter `title`, skipping unchanged notes whose
+/// `(content_hash, mtime_ns)` already match SQLite, and committing in small
+/// batches off the Tokio worker thread.
+///
+/// Acquires the single-flight indexing lock on `store` so concurrent callers
+/// never launch duplicate indexing passes.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "convenience wrapper used by tests; startup uses index_vault_into_store_with_guard"
+    )
+)]
 pub async fn index_vault_into_store(
     vault_path: &Path,
     paths: &[String],
-    store: &Mutex<IndexStore>,
+    store: &IndexHandle,
     embeddings: &EmbeddingManager,
 ) {
     if paths.is_empty() {
         return;
     }
+    let guard = store.lock_indexing().await;
+    index_vault_into_store_with_guard(vault_path, paths, store, embeddings, guard).await;
+}
 
-    let dim = {
-        let guard = store.lock().await;
-        guard.meta().dim
+/// Same as [`index_vault_into_store`], using an already-acquired single-flight
+/// indexing guard so callers (such as [`crate::SharedState::new`]) can claim
+/// single-flight ownership before spawning a background task.
+pub async fn index_vault_into_store_with_guard(
+    vault_path: &Path,
+    paths: &[String],
+    store: &IndexHandle,
+    embeddings: &EmbeddingManager,
+    _indexing_guard: OwnedMutexGuard<()>,
+) {
+    if paths.is_empty() {
+        return;
+    }
+
+    let dim = store.dim();
+    let existing_stats: HashMap<String, StoredNoteStat> = match store.list_note_stats().await {
+        Ok(stats) => stats
+            .into_iter()
+            .map(|stat| (stat.path.clone(), stat))
+            .collect(),
+        Err(err) => {
+            tracing::warn!(error = %err, "Failed to read existing note stats; indexing all notes");
+            HashMap::new()
+        }
     };
 
-    // Read files asynchronously without holding any lock.
-    let mut prepared: Vec<(String, String, i64, Vec<String>)> = Vec::with_capacity(paths.len());
+    let embeddings_enabled = embeddings.is_enabled();
+    let mut batch: Vec<NoteIndexInput> = Vec::with_capacity(INDEX_UPSERT_BATCH_SIZE);
+    let mut skipped_unchanged = 0usize;
+    let mut indexed_notes = 0usize;
+
     for rel_path in paths {
         let full_path = vault_path.join(rel_path);
         let Ok(content) = fs::read_to_string(&full_path).await else {
@@ -223,68 +263,112 @@ pub async fn index_vault_into_store(
             .map(|d| d.as_nanos() as i64)
             .unwrap_or(0);
 
-        let chunking = chunk_note(rel_path, None, &content, &ChunkConfig::default());
-        let chunk_texts: Vec<String> = chunking.chunks.into_iter().map(|c| c.text).collect();
-        prepared.push((rel_path.clone(), content, mtime_ns, chunk_texts));
-    }
+        let prepared = prepare_note_for_indexing(rel_path, &content);
+        if let Some(existing) = existing_stats.get(&prepared.normalized_path)
+            && existing.content_hash == prepared.content_hash
+            && existing.mtime_ns == mtime_ns
+        {
+            skipped_unchanged += 1;
+            continue;
+        }
 
-    let mut inputs: Vec<NoteIndexInput> = Vec::with_capacity(prepared.len());
-    let mut embeddings_active = embeddings.is_enabled();
-
-    for (rel_path, content, mtime_ns, chunk_texts) in prepared {
-        let chunk_embeddings = if embeddings_active && !chunk_texts.is_empty() {
-            match encode_chunks_batched(embeddings, &chunk_texts).await {
-                Ok(vecs) => Some(vecs),
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        "Chunk embedding failed during vault indexing; continuing with lexical-only index"
-                    );
-                    embeddings_active = false;
-                    None
+        let chunk_embeddings = if embeddings_enabled {
+            if prepared.chunk_texts.is_empty() {
+                Some(Vec::new())
+            } else {
+                match encode_chunks_batched(embeddings, &prepared.chunk_texts).await {
+                    Ok(vecs) if vecs.len() == prepared.chunking.chunks.len() => Some(vecs),
+                    Ok(vecs) => {
+                        tracing::warn!(
+                            path = %prepared.normalized_path,
+                            expected = prepared.chunking.chunks.len(),
+                            actual = vecs.len(),
+                            "Embedding provider returned mismatched chunk vector count; skipping note to avoid corrupting index"
+                        );
+                        continue;
+                    }
+                    Err(err) => {
+                        // Do NOT persist dummy `[1.0, 0.0, ...]` vectors under an
+                        // active model's metadata: skipping leaves the note
+                        // unindexed so a subsequent run retries real embeddings.
+                        tracing::warn!(
+                            path = %prepared.normalized_path,
+                            error = %err,
+                            "Chunk embedding failed during vault indexing; aborting remaining semantic indexing without writing placeholder vectors"
+                        );
+                        break;
+                    }
                 }
             }
         } else {
+            // Explicitly disabled mode (`provider_id = "disabled"`, `dim = 1`):
+            // persist FTS5 + section metadata with placeholder 1-dim vectors.
             None
         };
 
-        let input = build_note_index_input(
-            &rel_path,
+        let input = build_note_index_input_from_prepared(
+            &prepared,
             &content,
             chunk_embeddings.as_deref(),
             dim,
             mtime_ns,
         );
-        inputs.push(input);
-    }
+        batch.push(input);
 
-    let mut guard = store.lock().await;
-    for note in &inputs {
-        if let Err(err) = guard.upsert_note(note) {
-            tracing::warn!(path = %note.path, error = %err, "Failed to upsert note into IndexStore");
+        if batch.len() >= INDEX_UPSERT_BATCH_SIZE {
+            let to_write = std::mem::take(&mut batch);
+            match store.upsert_notes_batch(to_write).await {
+                Ok(n) => indexed_notes += n,
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed to commit batch into IndexStore");
+                }
+            }
         }
     }
+
+    if !batch.is_empty() {
+        match store.upsert_notes_batch(batch).await {
+            Ok(n) => indexed_notes += n,
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to commit final batch into IndexStore");
+            }
+        }
+    }
+
+    tracing::debug!(
+        indexed_notes,
+        skipped_unchanged,
+        total_paths = paths.len(),
+        "Incremental v2 vault indexing pass finished"
+    );
 }
 
+/// Ensure the store has been populated for standalone/test callers without
+/// ever launching duplicate indexing passes or blocking behind an in-flight
+/// background startup index.
 async fn ensure_store_populated(
     vault_path: &Path,
     snapshot: &GraphSnapshot,
-    store: &Mutex<IndexStore>,
+    store: &IndexHandle,
     embeddings: &EmbeddingManager,
 ) {
     if snapshot.note_count() == 0 {
         return;
     }
-    let is_empty = {
-        let guard = store.lock().await;
-        guard
-            .list_note_stats()
-            .map(|stats| stats.is_empty())
-            .unwrap_or(false)
+    // Single-flight non-blocking check: if background indexing is already
+    // running, do NOT block the request or launch a duplicate pass.
+    let Some(indexing_guard) = store.try_lock_indexing() else {
+        return;
     };
+    let is_empty = store
+        .list_note_stats()
+        .await
+        .map(|stats| stats.is_empty())
+        .unwrap_or(false);
     if is_empty {
         let paths: Vec<String> = snapshot.notes().iter().map(|n| n.path.clone()).collect();
-        index_vault_into_store(vault_path, &paths, store, embeddings).await;
+        index_vault_into_store_with_guard(vault_path, &paths, store, embeddings, indexing_guard)
+            .await;
     }
 }
 
@@ -449,7 +533,7 @@ mod tests {
     async fn setup_fixture() -> (
         tempfile::TempDir,
         Arc<GraphSnapshot>,
-        Mutex<IndexStore>,
+        IndexHandle,
         EmbeddingManager,
     ) {
         let dir = tempfile::tempdir().unwrap();
@@ -504,7 +588,7 @@ mod tests {
             1,
             1,
         );
-        let store = Mutex::new(IndexStore::open(&index_dir, &meta).unwrap());
+        let store = IndexHandle::new(crate::index::store::IndexStore::open(&index_dir, &meta).unwrap());
 
         (dir, snapshot, store, embeddings)
     }
@@ -624,5 +708,83 @@ mod tests {
         let results = structured["results"].as_array().unwrap();
         assert!(!results.is_empty());
         assert_eq!(results[0]["path"], "plans/search.md");
+    }
+
+    #[tokio::test]
+    async fn test_recommend_honors_search_config_recommend_min_score() {
+        let (dir, snapshot, store, embeddings) = setup_fixture().await;
+        let vault = dir.path().join("vault");
+
+        // Configure a very high `recommend_min_score` (0.99) in SearchConfig:
+        // non-seed-only recommend with `params.min_score: None` must honor it.
+        let strict_cfg = SearchConfig {
+            recommend_min_score: 0.99,
+            ..SearchConfig::default()
+        };
+        let params = crate::RecommendParams {
+            query: "pagerank graph".to_string(),
+            context_text: None,
+            seeds: Vec::new(),
+            exclude: Vec::new(),
+            exclude_sections: Vec::new(),
+            limit: Some(5),
+            include_folders: Vec::new(),
+            min_score: None,
+            debug: false,
+        };
+        let strict_res = recommend(&vault, Arc::clone(&snapshot), &store, &embeddings, &strict_cfg, &params)
+            .await
+            .unwrap();
+        let strict_results = strict_res.structured_content.as_ref().unwrap()["results"]
+            .as_array()
+            .unwrap();
+        assert!(
+            strict_results.is_empty(),
+            "non-seed-only recommend should honor SearchConfig::recommend_min_score=0.99"
+        );
+
+        // Empty-query seed-only recommend must still use SEED_ONLY_RECOMMEND_MIN_SCORE (0.35),
+        // not the non-seed-only `recommend_min_score`.
+        let seed_only_params = crate::RecommendParams {
+            query: String::new(),
+            context_text: None,
+            seeds: vec!["plans/neighbor.md".to_string()],
+            exclude: Vec::new(),
+            exclude_sections: Vec::new(),
+            limit: Some(5),
+            include_folders: Vec::new(),
+            min_score: None,
+            debug: false,
+        };
+        let seed_res = recommend(&vault, snapshot, &store, &embeddings, &strict_cfg, &seed_only_params)
+            .await
+            .unwrap();
+        let seed_results = seed_res.structured_content.as_ref().unwrap()["results"]
+            .as_array()
+            .unwrap();
+        assert!(
+            !seed_results.is_empty(),
+            "empty-query seed-only recommend should keep SEED_ONLY_RECOMMEND_MIN_SCORE=0.35"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_index_vault_skips_unchanged_notes_on_restart() {
+        let (dir, snapshot, store, embeddings) = setup_fixture().await;
+        let vault = dir.path().join("vault");
+        let paths: Vec<String> = snapshot.notes().iter().map(|n| n.path.clone()).collect();
+
+        // First indexing pass embeds all notes.
+        index_vault_into_store(&vault, &paths, &store, &embeddings).await;
+        let first_encoded = embeddings.encoded_text_count();
+        assert!(first_encoded > 0);
+
+        // Second indexing pass with unchanged files skips every note (0 new embeddings).
+        index_vault_into_store(&vault, &paths, &store, &embeddings).await;
+        assert_eq!(
+            embeddings.encoded_text_count(),
+            first_encoded,
+            "unchanged notes matching (content_hash, mtime_ns) must not be re-embedded"
+        );
     }
 }

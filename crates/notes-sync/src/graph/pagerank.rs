@@ -6,11 +6,29 @@ use std::collections::{HashMap, HashSet};
 use super::GraphIndex;
 use super::snapshot::{DEFAULT_EXCLUDED_FOLDERS, GraphSnapshot, W_CONTAIN_DOWN};
 
-#[allow(dead_code)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "legacy whole-note PageRank constant retained for compatibility tests"
+    )
+)]
 const DEFAULT_DAMPING: f64 = 0.85;
-#[allow(dead_code)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "legacy whole-note PageRank constant retained for compatibility tests"
+    )
+)]
 const DEFAULT_TOLERANCE: f64 = 1e-6;
-#[allow(dead_code)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "legacy whole-note PageRank constant retained for compatibility tests"
+    )
+)]
 const DEFAULT_MAX_ITER: usize = 100;
 
 /// Two-tier PPR damping factor (Plan §3.1.4).

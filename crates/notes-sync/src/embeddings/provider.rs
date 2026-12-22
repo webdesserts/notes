@@ -23,6 +23,9 @@ use super::onnx::LocalOnnxProvider;
 /// Provider identifier for the built-in pure-Rust Candle backend.
 pub const CANDLE_PROVIDER_ID: &str = "candle";
 
+/// Provider identifier when semantic embeddings are explicitly disabled.
+pub const DISABLED_PROVIDER_ID: &str = "disabled";
+
 /// Hugging Face model ID for the built-in Candle BERT encoder.
 pub const CANDLE_MINILM_MODEL_ID: &str = "sentence-transformers/all-MiniLM-L6-v2";
 
@@ -572,6 +575,53 @@ pub fn provider_from_config_with_fallback(
             );
             candle_fallback()
         }
+    }
+}
+
+/// No-op [`EmbeddingProvider`] used when semantic embeddings are explicitly disabled.
+///
+/// Exposes distinct metadata (`provider_id = "disabled"`, `model_id = "disabled"`)
+/// so disabled-mode indexing never writes placeholder vectors under an active
+/// provider's index metadata.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DisabledProvider;
+
+#[async_trait]
+impl EmbeddingProvider for DisabledProvider {
+    fn provider_id(&self) -> &str {
+        DISABLED_PROVIDER_ID
+    }
+
+    fn model_id(&self) -> &str {
+        "disabled"
+    }
+
+    fn dim(&self) -> usize {
+        1
+    }
+
+    fn max_tokens(&self) -> usize {
+        0
+    }
+
+    fn model_fingerprint(&self) -> Option<String> {
+        Some("disabled:none".to_string())
+    }
+
+    async fn initialize(&self) -> Result<(), EmbeddingError> {
+        Ok(())
+    }
+
+    async fn embed_query(&self, _text: &str) -> Result<Vec<f32>, EmbeddingError> {
+        Err(EmbeddingError::ModelLoad(
+            "embedding provider is disabled".to_string(),
+        ))
+    }
+
+    async fn embed_documents(&self, _texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        Err(EmbeddingError::ModelLoad(
+            "embedding provider is disabled".to_string(),
+        ))
     }
 }
 

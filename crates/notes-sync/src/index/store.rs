@@ -68,6 +68,9 @@ pub enum IndexError {
 
     #[error("invalid index metadata: {reason}")]
     InvalidMeta { reason: String },
+
+    #[error("blocking index task failed: {reason}")]
+    TaskJoin { reason: String },
 }
 
 /// Metadata identity stored in the `meta` table of each generation DB.
@@ -685,6 +688,118 @@ impl IndexStore {
             dim,
             chunks,
             vectors,
+        })
+    }
+
+    /// Load chunk metadata without reading or decoding `f16` embedding blobs.
+    ///
+    /// Used by degraded lexical-only and seed-only queries so they never scan
+    /// or decode vector blobs from SQLite.
+    pub fn load_chunk_metadata_only(&self) -> Result<ChunkVectorMatrix, IndexError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT c.chunk_id, c.note_path, n.title, n.folder, c.chunk_idx, \
+                        c.section_id, c.section_path, c.start_line, c.end_line, \
+                        c.section_tokens, c.is_whole_note, c.address, c.content_hash, \
+                        c.text_body \
+                 FROM chunks c \
+                 JOIN notes n ON n.path = c.note_path \
+                 ORDER BY c.chunk_id",
+            )
+            .map_err(|source| IndexError::Sqlite {
+                context: "prepare load_chunk_metadata_only",
+                source,
+            })?;
+
+        let mut rows = stmt.query([]).map_err(|source| IndexError::Sqlite {
+            context: "query load_chunk_metadata_only",
+            source,
+        })?;
+
+        let dim = self.meta.dim;
+        let mut chunks = Vec::new();
+
+        while let Some(row) = rows.next().map_err(|source| IndexError::Sqlite {
+            context: "iterate chunk metadata row",
+            source,
+        })? {
+            chunks.push(StoredChunkMeta {
+                chunk_id: row.get(0).map_err(|source| IndexError::Sqlite {
+                    context: "read chunk_id",
+                    source,
+                })?,
+                note_path: row.get(1).map_err(|source| IndexError::Sqlite {
+                    context: "read note_path",
+                    source,
+                })?,
+                title: row.get(2).map_err(|source| IndexError::Sqlite {
+                    context: "read title",
+                    source,
+                })?,
+                folder: row.get(3).map_err(|source| IndexError::Sqlite {
+                    context: "read folder",
+                    source,
+                })?,
+                chunk_idx: row
+                    .get::<_, i64>(4)
+                    .map_err(|source| IndexError::Sqlite {
+                        context: "read chunk_idx",
+                        source,
+                    })?
+                    .max(0) as usize,
+                section_id: row.get(5).map_err(|source| IndexError::Sqlite {
+                    context: "read section_id",
+                    source,
+                })?,
+                section_path: row.get(6).map_err(|source| IndexError::Sqlite {
+                    context: "read section_path",
+                    source,
+                })?,
+                start_line: row
+                    .get::<_, i64>(7)
+                    .map_err(|source| IndexError::Sqlite {
+                        context: "read start_line",
+                        source,
+                    })?
+                    .max(0) as usize,
+                end_line: row
+                    .get::<_, i64>(8)
+                    .map_err(|source| IndexError::Sqlite {
+                        context: "read end_line",
+                        source,
+                    })?
+                    .max(0) as usize,
+                section_tokens: row
+                    .get::<_, i64>(9)
+                    .map_err(|source| IndexError::Sqlite {
+                        context: "read section_tokens",
+                        source,
+                    })?
+                    .max(0) as usize,
+                is_whole_note: row.get::<_, i64>(10).map_err(|source| IndexError::Sqlite {
+                    context: "read is_whole_note",
+                    source,
+                })? != 0,
+                address: row.get(11).map_err(|source| IndexError::Sqlite {
+                    context: "read address",
+                    source,
+                })?,
+                content_hash: row.get(12).map_err(|source| IndexError::Sqlite {
+                    context: "read content_hash",
+                    source,
+                })?,
+                text_body: row.get(13).map_err(|source| IndexError::Sqlite {
+                    context: "read text_body",
+                    source,
+                })?,
+            });
+        }
+
+        Ok(ChunkVectorMatrix {
+            dim,
+            chunks,
+            vectors: Vec::new(),
         })
     }
 

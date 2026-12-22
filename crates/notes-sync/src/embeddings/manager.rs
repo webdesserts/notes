@@ -9,14 +9,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::fs;
 use tokio::sync::{Mutex, RwLock};
 
-use crate::config::EmbeddingConfig;
+use crate::config::{EmbeddingConfig, EmbeddingProviderKind};
 
 use super::persist::{
     CACHE_FILENAME, CacheEntry, ValidatedCache, build_envelope, decode_cache,
     encode_and_write_cache,
 };
+#[cfg(test)]
+use super::provider::CandleProvider;
 use super::provider::{
-    CandleProvider, EmbeddingError, EmbeddingProvider, provider_from_config_with_fallback,
+    DisabledProvider, EmbeddingError, EmbeddingProvider, provider_from_config_with_fallback,
 };
 
 /// Manages semantic embeddings for notes.
@@ -78,19 +80,20 @@ impl EmbeddingManager {
     ///
     /// The model will be downloaded automatically if not present (unless
     /// compiled with `embedded-model`).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "default constructor retained for tests and callers")
-    )]
+    #[cfg(test)]
     pub fn new(vault_path: &Path) -> Self {
         let model_dir = vault_path.join(".obsidian/models/all-MiniLM-L6-v2");
         Self::with_provider(vault_path, Arc::new(CandleProvider::new(model_dir)))
     }
 
     /// Create a new embedding manager from [`EmbeddingConfig`], selecting
-    /// [`super::LocalOnnxProvider`] when configured and installed locally, or
+    /// [`super::LocalOnnxProvider`] when configured and installed locally,
+    /// returning a disabled manager for [`EmbeddingProviderKind::Disabled`], or
     /// falling back to [`CandleProvider`] when local ONNX weights are absent.
     pub fn from_config(vault_path: &Path, config: &EmbeddingConfig) -> Self {
+        if config.provider == EmbeddingProviderKind::Disabled {
+            return Self::disabled(vault_path);
+        }
         let provider = provider_from_config_with_fallback(config, vault_path);
         Self::with_provider(vault_path, provider)
     }
@@ -116,8 +119,12 @@ impl EmbeddingManager {
 
     /// Create a disabled embedding manager that never loads a model and causes
     /// retrieval to degrade cleanly to lexical FTS5 + graph mode.
+    ///
+    /// Uses [`DisabledProvider`] (`provider_id = "disabled"`) so disabled-mode
+    /// index metadata never collides with or poisons an active provider's
+    /// SQLite index generation.
     pub fn disabled(vault_path: &Path) -> Self {
-        let mut manager = Self::new(vault_path);
+        let mut manager = Self::with_provider(vault_path, Arc::new(DisabledProvider));
         manager.enabled = false;
         manager
     }
@@ -152,6 +159,10 @@ impl EmbeddingManager {
     ///
     /// Uses write lock for the entire operation to prevent race conditions.
     pub async fn initialize(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+
         // Hold write lock for entire initialization to prevent TOCTOU race
         let mut initialized = self.initialized.write().await;
         if *initialized {
@@ -260,6 +271,7 @@ impl EmbeddingManager {
         &self,
         notes: &[(String, String)], // (path, content)
     ) -> Result<Vec<(String, Vec<f32>)>> {
+        anyhow::ensure!(self.enabled, "embeddings are disabled");
         self.ensure_loaded().await?;
 
         let expected_dim = self.provider.dim();
@@ -1259,5 +1271,41 @@ mod persistence_tests {
 
         assert_eq!(manager.encoded_text_count(), 1);
         assert!(!vault.path().join(".obsidian").join(CACHE_FILENAME).exists());
+    }
+
+    #[tokio::test]
+    async fn test_disabled_manager_from_config_guards_all_calls_and_exposes_disabled_metadata() {
+        let vault = tempfile::tempdir().unwrap();
+        let cfg = EmbeddingConfig {
+            provider: EmbeddingProviderKind::Disabled,
+            ..EmbeddingConfig::default()
+        };
+        let manager = EmbeddingManager::from_config(vault.path(), &cfg);
+        assert!(!manager.is_enabled());
+        assert_eq!(manager.provider().provider_id(), "disabled");
+        assert_eq!(manager.model_id(), "disabled");
+        assert_eq!(
+            manager.provider().model_fingerprint().as_deref(),
+            Some("disabled:none")
+        );
+
+        // `initialize()` is a no-op when disabled and never loads a model.
+        manager.initialize().await.unwrap();
+
+        // All encoding entrypoints fail fast when disabled.
+        assert!(
+            manager
+                .encode_query_texts(&["hello".to_string()])
+                .await
+                .is_err()
+        );
+        assert!(manager.encode_documents(&["hello"]).await.is_err());
+        assert!(
+            manager
+                .get_embeddings_batch(&[("a.md".to_string(), "body".to_string())])
+                .await
+                .is_err()
+        );
+        assert_eq!(manager.encoded_text_count(), 0);
     }
 }

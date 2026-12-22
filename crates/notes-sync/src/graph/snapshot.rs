@@ -658,7 +658,8 @@ impl GraphSnapshot {
             .collect();
         let norm_included: Vec<String> = include_folders
             .iter()
-            .filter_map(|f| normalize_folder_prefix(f))
+            .map(|f| normalize_vault_path(f).to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
             .collect();
 
         let mut note_allowed = Vec::with_capacity(self.notes.len());
@@ -667,9 +668,13 @@ impl GraphSnapshot {
                 .iter()
                 .any(|prefix| note.normalized_lower_path.starts_with(prefix));
             let is_opted_in = is_excluded
-                && norm_included
-                    .iter()
-                    .any(|prefix| note.normalized_lower_path.starts_with(prefix));
+                && norm_included.iter().any(|inc| {
+                    note.normalized_lower_path == *inc
+                        || note
+                            .normalized_lower_path
+                            .strip_prefix(inc.as_str())
+                            .is_some_and(|rest| rest.starts_with('/'))
+                });
             let ok = !is_excluded || is_opted_in;
             note_allowed.push(ok);
             allowed.push(ok);
