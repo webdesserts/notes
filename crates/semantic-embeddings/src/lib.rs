@@ -17,6 +17,13 @@ pub const EMBEDDING_DIM: usize = 384;
 /// Type alias for an embedding vector.
 pub type Embedding = Vec<f32>;
 
+/// Return the raw embedded `tokenizer.json` payload (when compiled with
+/// `embedded-model` feature).
+#[cfg(feature = "embedded-model")]
+pub fn embedded_tokenizer_json() -> &'static str {
+    embedded::TOKENIZER_JSON
+}
+
 // Auto-initialize logging for debug builds
 #[cfg(feature = "debug")]
 #[ctor::ctor]
@@ -110,11 +117,19 @@ impl SemanticEmbeddings {
     /// Returns an error if model loading fails (should not happen with valid embedded data).
     #[cfg(feature = "embedded-model")]
     pub fn load_embedded_model(&self) -> anyhow::Result<()> {
-        self.model.load_model(
-            embedded::CONFIG_JSON,
-            embedded::TOKENIZER_JSON,
-            embedded::MODEL_WEIGHTS,
-        )
+        self.load_embedded_model_with_tokenizer(embedded::TOKENIZER_JSON)
+    }
+
+    /// Load the embedded model using a caller-provided `tokenizer.json` payload
+    /// (when compiled with `embedded-model` feature).
+    ///
+    /// Uses the embedded `config.json` and `model.safetensors` weights while
+    /// allowing callers to adjust tokenizer settings (such as truncation
+    /// `max_length`) identically to disk-loaded models.
+    #[cfg(feature = "embedded-model")]
+    pub fn load_embedded_model_with_tokenizer(&self, tokenizer_json: &str) -> anyhow::Result<()> {
+        self.model
+            .load_model(embedded::CONFIG_JSON, tokenizer_json, embedded::MODEL_WEIGHTS)
     }
 
     /// Identity fingerprint of the currently loaded model, if any.

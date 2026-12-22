@@ -13,7 +13,7 @@ use super::persist::{
     CACHE_FILENAME, CacheEntry, ValidatedCache, build_envelope, decode_cache,
     encode_and_write_cache,
 };
-use super::provider::{CandleProvider, EmbeddingProvider};
+use super::provider::{CandleProvider, EmbeddingError, EmbeddingProvider};
 
 /// Manages semantic embeddings for notes.
 ///
@@ -146,6 +146,13 @@ impl EmbeddingManager {
             .await
             .context("Failed to initialize embedding provider")?;
 
+        anyhow::ensure!(
+            self.provider.dim() > 0,
+            "embedding provider `{}` ({}) reported zero dimension",
+            self.provider.provider_id(),
+            self.provider.model_id()
+        );
+
         // Load cache from disk
         self.load_cache().await?;
 
@@ -176,9 +183,17 @@ impl EmbeddingManager {
     /// them would dirty the snapshot on every search.
     pub async fn encode_query_texts(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         self.ensure_loaded().await?;
+        let expected_dim = self.provider.dim();
         let mut results = Vec::with_capacity(texts.len());
         for text in texts {
             let embedding = self.provider.embed_query(text).await?;
+            if embedding.len() != expected_dim {
+                return Err(EmbeddingError::DimensionMismatch {
+                    expected: expected_dim,
+                    actual: embedding.len(),
+                }
+                .into());
+            }
             self.encoded_text_count.fetch_add(1, Ordering::Relaxed);
             results.push(embedding);
         }
@@ -239,6 +254,22 @@ impl EmbeddingManager {
                     .map(|(_, content, _)| content.as_str())
                     .collect();
                 let embeddings = self.provider.embed_documents(&texts).await?;
+                anyhow::ensure!(
+                    embeddings.len() == texts.len(),
+                    "embedding provider `{}` returned {} vectors for {} input texts",
+                    self.provider.provider_id(),
+                    embeddings.len(),
+                    texts.len()
+                );
+                for embedding in &embeddings {
+                    if embedding.len() != expected_dim {
+                        return Err(EmbeddingError::DimensionMismatch {
+                            expected: expected_dim,
+                            actual: embedding.len(),
+                        }
+                        .into());
+                    }
+                }
                 self.encoded_text_count
                     .fetch_add(texts.len() as u64, Ordering::Relaxed);
 
@@ -358,19 +389,12 @@ impl EmbeddingManager {
     /// process may be replacing it, and the next snapshot publish overwrites
     /// atomically anyway.
     async fn load_cache(&self) -> Result<()> {
-        if !self.cache_path.exists() {
-            tracing::debug!("No embedding cache on disk; starting with empty cache");
-            return Ok(());
-        }
-
-        let Some(fingerprint) = self.provider.model_fingerprint() else {
-            tracing::warn!("Model fingerprint unavailable; skipping embedding cache load");
-            return Ok(());
-        };
-        let expected_dim = self.provider.dim();
-
         let json = match fs::read_to_string(&self.cache_path).await {
             Ok(json) => json,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                tracing::debug!("No embedding cache on disk; starting with empty cache");
+                return Ok(());
+            }
             Err(e) => {
                 tracing::warn!(
                     "Failed to read embedding cache: {}. Starting with empty cache.",
@@ -379,6 +403,12 @@ impl EmbeddingManager {
                 return Ok(());
             }
         };
+
+        let Some(fingerprint) = self.provider.model_fingerprint() else {
+            tracing::warn!("Model fingerprint unavailable; skipping embedding cache load");
+            return Ok(());
+        };
+        let expected_dim = self.provider.dim();
 
         match decode_cache(json, &fingerprint, expected_dim).await {
             Ok(Some(ValidatedCache {
@@ -431,7 +461,13 @@ impl EmbeddingManager {
     /// Diagnostic counter: production code never reads it, but it lets tests
     /// and tooling prove compatible restarts re-encode nothing. (The counter
     /// itself is always maintained.)
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "diagnostic counter read by tests and tooling to prove cache reuse"
+        )
+    )]
     pub fn encoded_text_count(&self) -> u64 {
         self.encoded_text_count.load(Ordering::Relaxed)
     }
@@ -522,6 +558,149 @@ mod tests {
             std::fs::read_to_string(vault.path().join(".obsidian").join(CACHE_FILENAME)).unwrap();
         let envelope: CacheEnvelope = serde_json::from_str(&cache_json).unwrap();
         assert_eq!(envelope.dimension, 32);
+    }
+
+    enum FaultMode {
+        ShortBatch,
+        WrongDocDim(usize),
+        WrongQueryDim(usize),
+    }
+
+    struct FaultyEmbeddingProvider {
+        dim: usize,
+        mode: FaultMode,
+    }
+
+    #[async_trait::async_trait]
+    impl EmbeddingProvider for FaultyEmbeddingProvider {
+        fn provider_id(&self) -> &str {
+            "faulty"
+        }
+
+        fn model_id(&self) -> &str {
+            "faulty-model"
+        }
+
+        fn dim(&self) -> usize {
+            self.dim
+        }
+
+        fn max_tokens(&self) -> usize {
+            256
+        }
+
+        fn model_fingerprint(&self) -> Option<String> {
+            Some("faulty-fp".to_string())
+        }
+
+        async fn embed_query(&self, _text: &str) -> std::result::Result<Vec<f32>, EmbeddingError> {
+            match self.mode {
+                FaultMode::WrongQueryDim(actual_dim) => Ok(vec![0.5; actual_dim]),
+                _ => Ok(vec![0.5; self.dim]),
+            }
+        }
+
+        async fn embed_documents(
+            &self,
+            texts: &[&str],
+        ) -> std::result::Result<Vec<Vec<f32>>, EmbeddingError> {
+            match self.mode {
+                FaultMode::ShortBatch => {
+                    let count = texts.len().saturating_sub(1);
+                    Ok(vec![vec![0.5; self.dim]; count])
+                }
+                FaultMode::WrongDocDim(actual_dim) => Ok(vec![vec![0.5; actual_dim]; texts.len()]),
+                FaultMode::WrongQueryDim(_) => Ok(vec![vec![0.5; self.dim]; texts.len()]),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_manager_rejects_zero_dim_provider_on_initialize() {
+        let vault = tempfile::tempdir().unwrap();
+        let provider = Arc::new(StubEmbeddingProvider::new(0));
+        let manager = EmbeddingManager::with_provider(vault.path(), provider);
+
+        let err = manager
+            .initialize()
+            .await
+            .expect_err("zero-dim provider must fail initialize");
+        assert!(
+            err.to_string().contains("zero dimension"),
+            "unexpected error: {err}"
+        );
+        assert!(!vault.path().join(".obsidian").join(CACHE_FILENAME).exists());
+    }
+
+    #[tokio::test]
+    async fn test_manager_rejects_short_batch_without_caching_or_counting() {
+        let vault = tempfile::tempdir().unwrap();
+        let provider = Arc::new(FaultyEmbeddingProvider {
+            dim: 8,
+            mode: FaultMode::ShortBatch,
+        });
+        let manager = EmbeddingManager::with_provider(vault.path(), provider);
+        let notes = vec![
+            ("knowledge/a.md".to_string(), "alpha".to_string()),
+            ("knowledge/b.md".to_string(), "beta".to_string()),
+        ];
+
+        let err = manager
+            .get_embeddings_batch(&notes)
+            .await
+            .expect_err("short batch must be rejected");
+        assert!(
+            err.to_string().contains("returned 1 vectors for 2"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(manager.encoded_text_count(), 0);
+        assert!(manager.cache.read().await.is_empty());
+        assert!(!vault.path().join(".obsidian").join(CACHE_FILENAME).exists());
+    }
+
+    #[tokio::test]
+    async fn test_manager_rejects_wrong_dim_in_batch_without_caching_or_counting() {
+        let vault = tempfile::tempdir().unwrap();
+        let provider = Arc::new(FaultyEmbeddingProvider {
+            dim: 8,
+            mode: FaultMode::WrongDocDim(4),
+        });
+        let manager = EmbeddingManager::with_provider(vault.path(), provider);
+        let notes = vec![("knowledge/a.md".to_string(), "alpha".to_string())];
+
+        let err = manager
+            .get_embeddings_batch(&notes)
+            .await
+            .expect_err("wrong-dim batch output must be rejected");
+        assert!(
+            err.to_string()
+                .contains("embedding dimension mismatch: expected 8, got 4"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(manager.encoded_text_count(), 0);
+        assert!(manager.cache.read().await.is_empty());
+        assert!(!vault.path().join(".obsidian").join(CACHE_FILENAME).exists());
+    }
+
+    #[tokio::test]
+    async fn test_manager_rejects_wrong_dim_in_query_without_counting() {
+        let vault = tempfile::tempdir().unwrap();
+        let provider = Arc::new(FaultyEmbeddingProvider {
+            dim: 8,
+            mode: FaultMode::WrongQueryDim(12),
+        });
+        let manager = EmbeddingManager::with_provider(vault.path(), provider);
+
+        let err = manager
+            .encode_query_texts(&["rust async".to_string()])
+            .await
+            .expect_err("wrong-dim query output must be rejected");
+        assert!(
+            err.to_string()
+                .contains("embedding dimension mismatch: expected 8, got 12"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(manager.encoded_text_count(), 0);
     }
 }
 

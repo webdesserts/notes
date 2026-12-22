@@ -9,7 +9,6 @@
 
 use async_trait::async_trait;
 use semantic_embeddings::SemanticEmbeddings;
-use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -33,6 +32,11 @@ pub const CANDLE_MINILM_DIM: usize = semantic_embeddings::EMBEDDING_DIM;
 /// supports 512). We override truncation to 256 tokens on load so long notes
 /// and chunks are not silently clipped at 128 tokens.
 pub const CANDLE_MINILM_MAX_TOKENS: usize = 256;
+
+/// Architectural positional-embedding limit (`max_position_embeddings`) of
+/// `all-MiniLM-L6-v2`. Requesting more tokens than this fails during BERT
+/// position-embedding lookup.
+pub const CANDLE_MINILM_MAX_POSITION_EMBEDDINGS: usize = 512;
 
 /// Typed error contract for [`EmbeddingProvider`] implementations.
 #[derive(Debug, thiserror::Error)]
@@ -98,6 +102,10 @@ pub enum EmbeddingError {
 /// Rejects non-HTTP(S) schemes, missing hosts, wildcard binds (`0.0.0.0`, `::`),
 /// cloud metadata IPs (`169.254.169.254`), private LAN addresses, and remote
 /// domains to prevent SSRF and unintended vault text egress.
+///
+/// Any future HTTP provider calling this guard should also configure its client
+/// with `reqwest::redirect::Policy::none()` so a local endpoint cannot redirect
+/// vault text off-host via a `302` or other HTTP redirect.
 #[cfg_attr(
     not(test),
     expect(
@@ -121,14 +129,12 @@ pub fn validate_loopback_endpoint(endpoint: &str) -> Result<reqwest::Url, Embedd
         }
     }
 
-    let host = url
-        .host_str()
-        .ok_or_else(|| EmbeddingError::InvalidEndpoint {
-            url: endpoint.to_string(),
-            reason: "URL has no host".to_string(),
-        })?;
+    let host = url.host().ok_or_else(|| EmbeddingError::InvalidEndpoint {
+        url: endpoint.to_string(),
+        reason: "URL has no host".to_string(),
+    })?;
 
-    if is_loopback_host(host) {
+    if is_loopback_host(&host) {
         return Ok(url);
     }
 
@@ -145,18 +151,12 @@ pub fn validate_loopback_endpoint(endpoint: &str) -> Result<reqwest::Url, Embedd
         reason = "helper for validate_loopback_endpoint"
     )
 )]
-fn is_loopback_host(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
+fn is_loopback_host(host: &url::Host<&str>) -> bool {
+    match host {
+        url::Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
     }
-
-    if let Some(ipv6_str) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        return ipv6_str
-            .parse::<Ipv6Addr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    }
-
-    host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Asynchronous text-embedding provider interface.
@@ -182,6 +182,15 @@ pub trait EmbeddingProvider: Send + Sync {
     ///
     /// Local weight-based providers may return `None` before [`Self::initialize`]
     /// has loaded the model assets.
+    ///
+    /// **Uniqueness invariant:** Persistence (`persist.rs`) relies on
+    /// `model_fingerprint` + `dim` to detect model switches without a separate
+    /// `model_id` field in the v1 cache envelope. Implementations **must**
+    /// incorporate `provider_id`, `model_id`, `max_tokens`, and pooling/prefix
+    /// semantics (or cryptographic hashes of the full model/tokenizer config
+    /// and weights) into the returned fingerprint so switching between models
+    /// that share a dimension (e.g. `all-MiniLM-L6-v2` 384d -> `bge-small-en-v1.5`
+    /// 384d) always invalidates cached vectors.
     fn model_fingerprint(&self) -> Option<String>;
 
     /// Perform any one-time async initialization (model download, weight load,
@@ -256,8 +265,8 @@ pub fn override_tokenizer_max_length(
 ///
 /// Runs all model loading, tokenization, and CPU inference on
 /// `tokio::task::spawn_blocking` so the Tokio async runtime is never blocked,
-/// and applies the explicit 256-token truncation override on disk-loaded
-/// tokenizers.
+/// and applies the explicit 256-token truncation override on both disk-loaded
+/// and embedded tokenizers.
 pub struct CandleProvider {
     embeddings: Arc<SemanticEmbeddings>,
     loaded: RwLock<bool>,
@@ -273,21 +282,51 @@ pub struct CandleProvider {
     max_tokens: usize,
 }
 
+fn validate_candle_max_tokens(
+    max_tokens: usize,
+    max_position_embeddings: usize,
+) -> Result<(), EmbeddingError> {
+    if max_tokens == 0 || max_tokens > max_position_embeddings {
+        return Err(EmbeddingError::ModelLoad(format!(
+            "max_tokens ({max_tokens}) must be within 1..={max_position_embeddings}"
+        )));
+    }
+    Ok(())
+}
+
 impl CandleProvider {
     /// Create a new `CandleProvider` using the default 256-token truncation
     /// ceiling for `all-MiniLM-L6-v2`.
     pub fn new(model_dir: PathBuf) -> Self {
-        Self::with_max_tokens(model_dir, CANDLE_MINILM_MAX_TOKENS)
-    }
-
-    /// Create a new `CandleProvider` with an explicit token truncation ceiling.
-    pub fn with_max_tokens(model_dir: PathBuf, max_tokens: usize) -> Self {
+        const {
+            assert!(
+                CANDLE_MINILM_MAX_TOKENS >= 1
+                    && CANDLE_MINILM_MAX_TOKENS <= CANDLE_MINILM_MAX_POSITION_EMBEDDINGS
+            );
+        }
         Self {
             embeddings: Arc::new(SemanticEmbeddings::new()),
             loaded: RwLock::new(false),
             model_dir,
-            max_tokens,
+            max_tokens: CANDLE_MINILM_MAX_TOKENS,
         }
+    }
+
+    /// Create a new `CandleProvider` with an explicit token truncation ceiling.
+    ///
+    /// Rejects values outside `1..=CANDLE_MINILM_MAX_POSITION_EMBEDDINGS` (`1..=512`).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "explicit max_tokens override for callers and tests")
+    )]
+    pub fn with_max_tokens(model_dir: PathBuf, max_tokens: usize) -> Result<Self, EmbeddingError> {
+        validate_candle_max_tokens(max_tokens, CANDLE_MINILM_MAX_POSITION_EMBEDDINGS)?;
+        Ok(Self {
+            embeddings: Arc::new(SemanticEmbeddings::new()),
+            loaded: RwLock::new(false),
+            model_dir,
+            max_tokens,
+        })
     }
 
     async fn ensure_loaded(&self) -> Result<(), EmbeddingError> {
@@ -310,6 +349,29 @@ impl CandleProvider {
 }
 
 #[cfg(not(feature = "embedded-model"))]
+fn parse_max_position_embeddings(config_json: &str) -> Result<Option<usize>, EmbeddingError> {
+    let data: serde_json::Value = serde_json::from_str(config_json)
+        .map_err(|err| EmbeddingError::ModelLoad(format!("failed to parse config.json: {err}")))?;
+    match data.get("max_position_embeddings") {
+        Some(value) => {
+            let max_pos = value.as_u64().ok_or_else(|| {
+                EmbeddingError::ModelLoad(
+                    "config.json `max_position_embeddings` must be a non-negative integer"
+                        .to_string(),
+                )
+            })?;
+            let max_pos = usize::try_from(max_pos).map_err(|_| {
+                EmbeddingError::ModelLoad(format!(
+                    "config.json `max_position_embeddings` ({max_pos}) overflows usize"
+                ))
+            })?;
+            Ok(Some(max_pos))
+        }
+        None => Ok(None),
+    }
+}
+
+#[cfg(not(feature = "embedded-model"))]
 fn load_candle_from_dir(
     embeddings: &SemanticEmbeddings,
     model_dir: &std::path::Path,
@@ -322,6 +384,10 @@ fn load_candle_from_dir(
     let config_json = std::fs::read_to_string(&config_path).map_err(|err| {
         EmbeddingError::ModelLoad(format!("failed to read {}: {err}", config_path.display()))
     })?;
+    let max_position_embeddings = parse_max_position_embeddings(&config_json)?
+        .unwrap_or(CANDLE_MINILM_MAX_POSITION_EMBEDDINGS);
+    validate_candle_max_tokens(max_tokens, max_position_embeddings)?;
+
     let raw_tokenizer_json = std::fs::read_to_string(&tokenizer_path).map_err(|err| {
         EmbeddingError::ModelLoad(format!("failed to read {}: {err}", tokenizer_path.display()))
     })?;
@@ -365,10 +431,16 @@ impl EmbeddingProvider for CandleProvider {
 
         #[cfg(feature = "embedded-model")]
         {
+            validate_candle_max_tokens(self.max_tokens, CANDLE_MINILM_MAX_POSITION_EMBEDDINGS)?;
             let embeddings = Arc::clone(&self.embeddings);
+            let max_tokens = self.max_tokens;
             tokio::task::spawn_blocking(move || {
+                let tokenizer_json = override_tokenizer_max_length(
+                    semantic_embeddings::embedded_tokenizer_json(),
+                    max_tokens,
+                )?;
                 embeddings
-                    .load_embedded_model()
+                    .load_embedded_model_with_tokenizer(&tokenizer_json)
                     .map_err(|err| EmbeddingError::ModelLoad(err.to_string()))
             })
             .await??;
@@ -437,6 +509,14 @@ impl EmbeddingProvider for CandleProvider {
                 .map_err(|err| EmbeddingError::Inference(err.to_string()))
         })
         .await??;
+
+        if vectors.len() != texts.len() {
+            return Err(EmbeddingError::Inference(format!(
+                "batch size mismatch: expected {} vectors, got {}",
+                texts.len(),
+                vectors.len()
+            )));
+        }
 
         for vector in &vectors {
             self.validate_dim(vector)?;
@@ -665,8 +745,41 @@ mod tests {
         assert_eq!(provider.max_tokens(), 256);
         assert!(provider.model_fingerprint().is_none());
 
-        let custom = CandleProvider::with_max_tokens(PathBuf::from("/tmp/nonexistent-model"), 512);
-        assert_eq!(custom.max_tokens(), 512);
+        let min_custom =
+            CandleProvider::with_max_tokens(PathBuf::from("/tmp/nonexistent-model"), 1).unwrap();
+        assert_eq!(min_custom.max_tokens(), 1);
+
+        let max_custom =
+            CandleProvider::with_max_tokens(PathBuf::from("/tmp/nonexistent-model"), 512).unwrap();
+        assert_eq!(max_custom.max_tokens(), 512);
+
+        assert!(matches!(
+            CandleProvider::with_max_tokens(PathBuf::from("/tmp/nonexistent-model"), 0),
+            Err(EmbeddingError::ModelLoad(_))
+        ));
+        assert!(matches!(
+            CandleProvider::with_max_tokens(PathBuf::from("/tmp/nonexistent-model"), 513),
+            Err(EmbeddingError::ModelLoad(_))
+        ));
+    }
+
+    #[cfg(not(feature = "embedded-model"))]
+    #[test]
+    fn test_parse_max_position_embeddings_and_bounds() {
+        assert_eq!(
+            parse_max_position_embeddings(r#"{"max_position_embeddings": 512}"#).unwrap(),
+            Some(512)
+        );
+        assert_eq!(parse_max_position_embeddings(r#"{}"#).unwrap(), None);
+        assert!(matches!(
+            parse_max_position_embeddings(r#"{"max_position_embeddings": "bad"}"#),
+            Err(EmbeddingError::ModelLoad(_))
+        ));
+        assert!(validate_candle_max_tokens(256, 256).is_ok());
+        assert!(matches!(
+            validate_candle_max_tokens(257, 256),
+            Err(EmbeddingError::ModelLoad(_))
+        ));
     }
 
     #[tokio::test]
