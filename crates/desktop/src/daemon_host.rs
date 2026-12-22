@@ -288,7 +288,7 @@ impl DaemonHost {
         let (index_worker, mcp_task) =
             match notes::SharedState::new_with_cancel(notes_config, mcp_token.clone()).await {
                 Ok(shared) => {
-                    let worker = shared.index_worker().clone();
+                    let worker = shared.index_worker().cloned();
                     let task = tauri::async_runtime::spawn(async move {
                         info!("Notes MCP server: starting on http://{}/mcp", mcp_listen);
                         if let Err(e) =
@@ -297,7 +297,7 @@ impl DaemonHost {
                             warn!("Notes MCP server on {} stopped: {}", mcp_listen, e);
                         }
                     });
-                    (Some(worker), task)
+                    (worker, task)
                 }
                 Err(e) => {
                     warn!("Notes MCP server failed to initialize shared state: {}", e);

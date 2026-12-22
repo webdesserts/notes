@@ -35,7 +35,7 @@ use embeddings::EmbeddingManager;
 use graph::GraphIndex;
 use index::{
     IndexHandle, IndexStatus, IndexStore, IndexWorker, IndexWorkerConfig, IndexWorkerHandle,
-    build_expected_index_meta, vault_index_dir,
+    WorkerOwnershipLock, build_expected_index_meta, vault_index_dir,
 };
 use storage::FileStorage;
 use watcher::VaultWatcher;
@@ -218,6 +218,20 @@ pub struct MoveNoteParams {
     pub to: String,
 }
 
+/// Controls whether a [`SharedState`] instance owns background SQLite indexing
+/// or delegates indexing to an external daemon (e.g., `NotesSync.app`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IndexOwnership {
+    /// Spawn an in-process [`IndexWorker`], hold `<index_dir>/worker.lock` when
+    /// available, and allow inline population if the store is empty.
+    #[default]
+    Owned,
+    /// Read-only index consumer: do NOT spawn [`IndexWorker`], do NOT hold
+    /// `worker.lock`, and do NOT trigger inline `ensure_store_populated`.
+    /// `VaultWatcher` still runs to keep the lightweight `GraphIndex` live.
+    ExternalDaemon,
+}
+
 /// Shared state that can be reused across multiple HTTP sessions.
 /// Pre-initialized once, then passed to each session's MemoryServer.
 #[derive(Clone)]
@@ -226,7 +240,10 @@ pub struct SharedState {
     graph: Arc<RwLock<GraphIndex>>,
     embeddings: Arc<EmbeddingManager>,
     index: IndexHandle,
-    index_worker: IndexWorkerHandle,
+    index_ownership: IndexOwnership,
+    index_worker: Option<IndexWorkerHandle>,
+    #[expect(dead_code, reason = "kept alive to hold <index_dir>/worker.lock while owned")]
+    worker_lock: Option<Arc<WorkerOwnershipLock>>,
     storage: Arc<FileStorage>,
     /// File watcher handle - kept alive for the lifetime of the shared state.
     #[expect(dead_code, reason = "kept alive to retain the active notify file watcher")]
@@ -324,6 +341,43 @@ impl SharedState {
         index_dir: PathBuf,
         cancel: CancellationToken,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::new_with_index_dir_cancel_and_ownership(
+            config,
+            index_dir,
+            cancel,
+            IndexOwnership::Owned,
+            None,
+        )
+        .await
+    }
+
+    /// Initialize shared state using the default vault index dir with explicit
+    /// [`IndexOwnership`] and optional pre-acquired [`WorkerOwnershipLock`].
+    pub async fn new_with_ownership(
+        config: Config,
+        ownership: IndexOwnership,
+        worker_lock: Option<WorkerOwnershipLock>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let index_dir = resolve_default_vault_index_dir(&config.vault_path);
+        Self::new_with_index_dir_cancel_and_ownership(
+            config,
+            index_dir,
+            CancellationToken::new(),
+            ownership,
+            worker_lock,
+        )
+        .await
+    }
+
+    /// Initialize shared state with an explicit `index_dir`, [`CancellationToken`],
+    /// [`IndexOwnership`], and optional pre-acquired [`WorkerOwnershipLock`].
+    pub async fn new_with_index_dir_cancel_and_ownership(
+        config: Config,
+        index_dir: PathBuf,
+        cancel: CancellationToken,
+        ownership: IndexOwnership,
+        preacquired_lock: Option<WorkerOwnershipLock>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         // Initialize graph index by scanning the vault
         let mut graph = GraphIndex::new();
         graph.initialize(&config.vault_path).await?;
@@ -339,35 +393,89 @@ impl SharedState {
 
         // Open per-vault SQLite v2 index store (`0700`/`0600`) off the async
         // worker thread (`flock` + WAL DDL).
+        let index_dir_for_open = index_dir.clone();
         let vault_for_open = config.vault_path.clone();
         let embeddings_for_open = Arc::clone(&embeddings);
         let opened_store = tokio::task::spawn_blocking(move || {
-            open_vault_index_store_in(&index_dir, &vault_for_open, &embeddings_for_open)
+            open_vault_index_store_in(&index_dir_for_open, &vault_for_open, &embeddings_for_open)
         })
         .await??;
         let index = IndexHandle::new(opened_store);
 
-        // Claim the single-flight indexing lock BEFORE spawning `IndexWorker` so
-        // any concurrent `search`/`recommend` arriving right after startup never
-        // launches a duplicate initial pass.
-        let startup_guard = index.lock_indexing().await;
-        let worker_config = IndexWorkerConfig {
-            embed_batch_size: config.embeddings.batch_size.max(1),
-            ..IndexWorkerConfig::default()
+        let (index_worker, worker_lock) = match ownership {
+            IndexOwnership::Owned => {
+                // Acquire `<index_dir>/worker.lock` non-blockingly if caller did not
+                // already acquire it. If another process holds it (rare boot race),
+                // warn and STILL run `Owned` so primary daemons (`NotesSync.app`)
+                // never silently lose their indexer.
+                let lock = match preacquired_lock {
+                    Some(lock) => Some(Arc::new(lock)),
+                    None => {
+                        let dir_for_lock = index_dir.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            WorkerOwnershipLock::try_acquire(&dir_for_lock)
+                        })
+                        .await
+                        {
+                            Ok(Ok(Some(lock))) => Some(Arc::new(lock)),
+                            Ok(Ok(None)) => {
+                                tracing::warn!(
+                                    index_dir = %index_dir.display(),
+                                    "worker.lock is already held by another process; continuing as Owned indexer"
+                                );
+                                None
+                            }
+                            Ok(Err(err)) => {
+                                tracing::warn!(
+                                    index_dir = %index_dir.display(),
+                                    error = %err,
+                                    "Failed to acquire worker.lock; continuing as Owned indexer"
+                                );
+                                None
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    index_dir = %index_dir.display(),
+                                    error = %err,
+                                    "worker.lock task panicked; continuing as Owned indexer"
+                                );
+                                None
+                            }
+                        }
+                    }
+                };
+
+                // Claim the single-flight indexing lock BEFORE spawning `IndexWorker` so
+                // any concurrent `search`/`recommend` arriving right after startup never
+                // launches a duplicate initial pass.
+                let startup_guard = index.lock_indexing().await;
+                let worker_config = IndexWorkerConfig {
+                    embed_batch_size: config.embeddings.batch_size.max(1),
+                    ..IndexWorkerConfig::default()
+                };
+                let worker = IndexWorker::spawn(
+                    config.vault_path.clone(),
+                    index.clone(),
+                    Arc::clone(&embeddings),
+                    worker_config,
+                    cancel,
+                    startup_guard,
+                );
+                (Some(worker), lock)
+            }
+            IndexOwnership::ExternalDaemon => {
+                // Read-only consumer: do not hold `worker.lock`, do not spawn
+                // `IndexWorker`, and do not eagerly initialize ONNX embeddings.
+                drop(preacquired_lock);
+                (None, None)
+            }
         };
-        let index_worker = IndexWorker::spawn(
-            config.vault_path.clone(),
-            index.clone(),
-            Arc::clone(&embeddings),
-            worker_config,
-            cancel,
-            startup_guard,
-        );
 
         // Create storage backend
         let storage = Arc::new(FileStorage::new(config.vault_path.clone()));
 
-        // Start file watcher to keep graph index and background search index up to date
+        // Start file watcher to keep graph index (and, when Owned, background
+        // search index) up to date on external filesystem edits.
         let watcher = match VaultWatcher::start(
             config.vault_path.clone(),
             graph.clone(),
@@ -391,7 +499,9 @@ impl SharedState {
             graph,
             embeddings,
             index,
+            index_ownership: ownership,
             index_worker,
+            worker_lock,
             storage,
             watcher,
         })
@@ -402,25 +512,32 @@ impl SharedState {
         &self.index
     }
 
-    /// Access the background [`IndexWorkerHandle`].
-    pub fn index_worker(&self) -> &IndexWorkerHandle {
-        &self.index_worker
+    /// Current [`IndexOwnership`] mode for this shared state.
+    pub fn index_ownership(&self) -> IndexOwnership {
+        self.index_ownership
+    }
+
+    /// Access the background [`IndexWorkerHandle`] when running in [`IndexOwnership::Owned`] mode.
+    pub fn index_worker(&self) -> Option<&IndexWorkerHandle> {
+        self.index_worker.as_ref()
     }
 
     /// Subscribe to live [`IndexStatus`] updates from the background worker.
-    pub fn index_status_rx(&self) -> tokio::sync::watch::Receiver<IndexStatus> {
-        self.index_worker.status_rx()
+    pub fn index_status_rx(&self) -> Option<tokio::sync::watch::Receiver<IndexStatus>> {
+        self.index_worker.as_ref().map(|w| w.status_rx())
     }
 
     /// Read the current [`IndexStatus`] snapshot.
-    pub fn index_status(&self) -> IndexStatus {
-        self.index_worker.status()
+    pub fn index_status(&self) -> Option<IndexStatus> {
+        self.index_worker.as_ref().map(|w| w.status())
     }
 
     /// Gracefully shut down the background [`IndexWorker`], finishing any active
     /// SQLite batch commit and checkpointing WAL.
     pub async fn shutdown(&self) {
-        self.index_worker.shutdown().await;
+        if let Some(worker) = &self.index_worker {
+            worker.shutdown().await;
+        }
     }
 }
 
@@ -475,8 +592,12 @@ impl MemoryServer {
         &self.shared.index
     }
 
-    fn index_worker(&self) -> &IndexWorkerHandle {
-        &self.shared.index_worker
+    fn index_worker(&self) -> Option<&IndexWorkerHandle> {
+        self.shared.index_worker.as_ref()
+    }
+
+    fn allow_inline_populate(&self) -> bool {
+        matches!(self.shared.index_ownership, IndexOwnership::Owned)
     }
 
     fn storage(&self) -> &FileStorage {
@@ -510,7 +631,9 @@ impl MemoryServer {
                 );
             }
         }
-        self.index_worker().enqueue_upsert(normalized);
+        if let Some(worker) = self.index_worker() {
+            worker.enqueue_upsert(normalized);
+        }
     }
 
     #[tool(
@@ -577,6 +700,7 @@ impl MemoryServer {
             self.embeddings(),
             &self.config().search,
             &params.0,
+            self.allow_inline_populate(),
         )
         .await
     }
@@ -601,6 +725,7 @@ impl MemoryServer {
             self.embeddings(),
             &self.config().search,
             &params.0,
+            self.allow_inline_populate(),
         )
         .await
     }
@@ -723,7 +848,9 @@ impl MemoryServer {
             &params.0.note,
         )
         .await?;
-        self.index_worker().enqueue_delete(deleted_path);
+        if let Some(worker) = self.index_worker() {
+            worker.enqueue_delete(deleted_path);
+        }
         Ok(result)
     }
 
@@ -752,10 +879,12 @@ impl MemoryServer {
             &params.0.to,
         )
         .await?;
-        self.index_worker().enqueue_delete(outcome.from_path);
-        self.index_worker().enqueue_upsert(outcome.to_path);
-        for rewritten in outcome.rewritten_paths {
-            self.index_worker().enqueue_upsert(rewritten);
+        if let Some(worker) = self.index_worker() {
+            worker.enqueue_delete(outcome.from_path);
+            worker.enqueue_upsert(outcome.to_path);
+            for rewritten in outcome.rewritten_paths {
+                worker.enqueue_upsert(rewritten);
+            }
         }
         Ok(result)
     }
@@ -791,11 +920,24 @@ impl rmcp::ServerHandler for MemoryServer {
 // Server functions
 // ---------------------------------------------------------------------------
 
-/// Run the server with STDIO transport.
+/// Run the server with STDIO transport (defaults to [`IndexOwnership::Owned`]).
 pub async fn run_stdio_server(config: Config) -> Result<(), Box<dyn std::error::Error>> {
-    tracing::info!("Vault path: {}", config.vault_path.display());
-    let server = MemoryServer::new(config).await?;
-    let shared = server.shared.clone();
+    run_stdio_server_with_ownership(config, IndexOwnership::Owned, None).await
+}
+
+/// Run the server with STDIO transport and explicit [`IndexOwnership`].
+pub async fn run_stdio_server_with_ownership(
+    config: Config,
+    ownership: IndexOwnership,
+    worker_lock: Option<WorkerOwnershipLock>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    tracing::info!(
+        vault = %config.vault_path.display(),
+        ownership = ?ownership,
+        "Starting Obsidian Memory MCP server (stdio)"
+    );
+    let shared = SharedState::new_with_ownership(config, ownership, worker_lock).await?;
+    let server = MemoryServer::from_shared(shared.clone());
 
     let service = server.serve(stdio()).await.inspect_err(|e| {
         tracing::error!("Error starting server: {}", e);
@@ -955,7 +1097,9 @@ mod tests {
             graph: std::sync::Arc::new(tokio::sync::RwLock::new(super::GraphIndex::new())),
             embeddings,
             index,
-            index_worker,
+            index_ownership: super::IndexOwnership::Owned,
+            index_worker: Some(index_worker),
+            worker_lock: None,
             storage: std::sync::Arc::new(super::FileStorage::new(vault_path.to_path_buf())),
             watcher: None,
         };
@@ -1546,7 +1690,7 @@ mod tests {
         assert!(elapsed < std::time::Duration::from_secs(1));
 
         // 2a. `replace_in_note` with `dry_run: true` MUST be a no-op on disk, graph, and index!
-        let status_before_dry_run = server.index_worker().status();
+        let status_before_dry_run = server.index_worker().expect("owned worker").status();
         let _ = server
             .replace_in_note(rmcp::handler::server::wrapper::Parameters(
                 super::ReplaceInNoteParams {
@@ -1562,7 +1706,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            server.index_worker().status().pending_jobs,
+            server.index_worker().expect("owned worker").status().pending_jobs,
             status_before_dry_run.pending_jobs,
             "replace_in_note(dry_run: true) must NOT enqueue an index job"
         );
@@ -1746,6 +1890,99 @@ mod tests {
             let archived_contents = std::fs::read_to_string(entry.path()).unwrap();
             assert_eq!(archived_contents, legacy_payload);
         }
+
+        shared.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn external_daemon_mode_skips_worker_and_inline_populate_while_keeping_graph_watcher_live()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path().join("vault");
+        let index_dir = tmp.path().join("index");
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::write(
+            vault.join("existing.md"),
+            "# Existing\n\nContains external_daemon_unindexed_token.\n",
+        )
+        .unwrap();
+
+        let config = crate::Config {
+            vault_path: vault.clone(),
+            vault_name: "external-daemon-vault".to_string(),
+            embeddings: crate::EmbeddingConfig {
+                provider: crate::EmbeddingProviderKind::Disabled,
+                ..crate::EmbeddingConfig::default()
+            },
+            search: crate::SearchConfig::default(),
+        };
+
+        let shared = crate::SharedState::new_with_index_dir_cancel_and_ownership(
+            config,
+            index_dir,
+            tokio_util::sync::CancellationToken::new(),
+            crate::IndexOwnership::ExternalDaemon,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(shared.index_ownership(), crate::IndexOwnership::ExternalDaemon);
+        assert!(
+            shared.index_worker().is_none(),
+            "ExternalDaemon must not spawn an in-process IndexWorker"
+        );
+        assert!(shared.index_status().is_none());
+        assert_eq!(
+            shared.index_handle().counts().await.unwrap(),
+            (0, 0),
+            "ExternalDaemon must not index the vault on startup"
+        );
+
+        // Calling `search` on an empty store in ExternalDaemon mode must NOT trigger
+        // inline `ensure_store_populated`.
+        let server = crate::MemoryServer::from_shared(shared.clone());
+        let _ = server
+            .search(rmcp::handler::server::wrapper::Parameters(super::SearchParams {
+                query: "external_daemon_unindexed_token".to_string(),
+                limit: Some(5),
+                include_folders: Vec::new(),
+                path_prefix: None,
+                debug: false,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            shared.index_handle().counts().await.unwrap(),
+            (0, 0),
+            "ExternalDaemon search must not inline-populate an empty SQLite store"
+        );
+
+        // External filesystem edits must STILL update the in-memory GraphIndex via VaultWatcher.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        std::fs::write(
+            vault.join("external_edit.md"),
+            "# External Edit\n\nLinks to [[LiveTarget]].\n",
+        )
+        .unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+        let mut saw_graph_update = false;
+        while tokio::time::Instant::now() < deadline {
+            let g = server.graph().read().await;
+            if g.get_forward_links("external_edit.md")
+                .is_some_and(|links| links.contains("LiveTarget"))
+            {
+                saw_graph_update = true;
+                break;
+            }
+            drop(g);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            saw_graph_update,
+            "ExternalDaemon VaultWatcher must keep GraphIndex live on external edits"
+        );
 
         shared.shutdown().await;
     }

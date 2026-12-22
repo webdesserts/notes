@@ -45,6 +45,7 @@ pub async fn execute(
     embeddings: &EmbeddingManager,
     search_config: &SearchConfig,
     params: &crate::SearchParams,
+    allow_inline_populate: bool,
 ) -> Result<CallToolResult, ErrorData> {
     let limit = params
         .limit
@@ -60,7 +61,9 @@ pub async fn execute(
         "Starting v2 hybrid search"
     );
 
-    ensure_store_populated(vault_path, &snapshot, store, embeddings).await;
+    if allow_inline_populate {
+        ensure_store_populated(vault_path, &snapshot, store, embeddings).await;
+    }
 
     let request = RetrievalRequest {
         kind: RetrievalKind::Search,
@@ -121,6 +124,7 @@ pub async fn recommend(
     embeddings: &EmbeddingManager,
     search_config: &SearchConfig,
     params: &crate::RecommendParams,
+    allow_inline_populate: bool,
 ) -> Result<CallToolResult, ErrorData> {
     let limit = params
         .limit
@@ -140,7 +144,9 @@ pub async fn recommend(
         "Starting v2 recommend"
     );
 
-    ensure_store_populated(vault_path, &snapshot, store, embeddings).await;
+    if allow_inline_populate {
+        ensure_store_populated(vault_path, &snapshot, store, embeddings).await;
+    }
 
     // Honor `SearchConfig::recommend_min_score` when `params.min_score` is `None`
     // for non-seed-only calls, while keeping `SEED_ONLY_RECOMMEND_MIN_SCORE = 0.35`
@@ -607,7 +613,15 @@ mod tests {
             path_prefix: Some("plans/".to_string()),
             debug: false,
         };
-        let res = execute(&vault, Arc::clone(&snapshot), &store, &embeddings, &cfg, &params)
+        let res = execute(
+            &vault,
+            Arc::clone(&snapshot),
+            &store,
+            &embeddings,
+            &cfg,
+            &params,
+            true,
+        )
             .await
             .unwrap();
 
@@ -632,7 +646,15 @@ mod tests {
             debug: true,
             ..params
         };
-        let debug_res = execute(&vault, snapshot, &store, &embeddings, &cfg, &debug_params)
+        let debug_res = execute(
+            &vault,
+            snapshot,
+            &store,
+            &embeddings,
+            &cfg,
+            &debug_params,
+            true,
+        )
             .await
             .unwrap();
         let debug_json = debug_res.structured_content.as_ref().unwrap();
@@ -658,7 +680,7 @@ mod tests {
             min_score: Some(0.30),
             debug: true,
         };
-        let res = recommend(&vault, snapshot, &store, &embeddings, &cfg, &params)
+        let res = recommend(&vault, snapshot, &store, &embeddings, &cfg, &params, true)
             .await
             .unwrap();
 
@@ -698,7 +720,7 @@ mod tests {
             path_prefix: None,
             debug: false,
         };
-        let res = execute(&vault, snapshot, &store, &disabled, &cfg, &params)
+        let res = execute(&vault, snapshot, &store, &disabled, &cfg, &params, true)
             .await
             .unwrap();
         let structured = res.structured_content.as_ref().unwrap();
@@ -732,7 +754,15 @@ mod tests {
             min_score: None,
             debug: false,
         };
-        let strict_res = recommend(&vault, Arc::clone(&snapshot), &store, &embeddings, &strict_cfg, &params)
+        let strict_res = recommend(
+            &vault,
+            Arc::clone(&snapshot),
+            &store,
+            &embeddings,
+            &strict_cfg,
+            &params,
+            true,
+        )
             .await
             .unwrap();
         let strict_results = strict_res.structured_content.as_ref().unwrap()["results"]
@@ -756,7 +786,15 @@ mod tests {
             min_score: None,
             debug: false,
         };
-        let seed_res = recommend(&vault, snapshot, &store, &embeddings, &strict_cfg, &seed_only_params)
+        let seed_res = recommend(
+            &vault,
+            snapshot,
+            &store,
+            &embeddings,
+            &strict_cfg,
+            &seed_only_params,
+            true,
+        )
             .await
             .unwrap();
         let seed_results = seed_res.structured_content.as_ref().unwrap()["results"]

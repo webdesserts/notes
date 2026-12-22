@@ -16,9 +16,12 @@ use crate::embeddings::models::{
 };
 use crate::index::{
     IndexHandle, IndexStatus, IndexStore, IndexWorkerConfig, LocalIndexStats, RebuildSummary,
-    build_expected_index_meta, rebuild_generation_into_store,
+    WorkerOwnershipLock, build_expected_index_meta, rebuild_generation_into_store,
 };
-use crate::{Config, resolve_default_vault_index_dir, run_http_server, run_stdio_server};
+use crate::{
+    Config, IndexOwnership, resolve_default_vault_index_dir, run_http_server,
+    run_stdio_server_with_ownership,
+};
 use clap::Parser;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
@@ -232,7 +235,10 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 let vault = vault.to_string_lossy().to_string();
                 init_mcp_tracing();
                 let config = Config::load_for_vault(&vault)?;
-                run_stdio_server(config).await
+                let index_dir = resolve_default_vault_index_dir(&config.vault_path);
+                let (ownership, worker_lock) =
+                    resolve_stdio_index_ownership(&config.vault_path, &index_dir).await;
+                run_stdio_server_with_ownership(config, ownership, worker_lock).await
             }
 
             McpAction::Up { vault, listen } => {
@@ -491,6 +497,56 @@ async fn probe_matching_daemon(
         return None;
     }
     Some(payload)
+}
+
+/// Decide whether `notes mcp io` should run in [`IndexOwnership::ExternalDaemon`]
+/// (delegating background indexing to a running `NotesSync.app` or peer `notes mcp io`)
+/// or acquire `<index_dir>/worker.lock` and run in [`IndexOwnership::Owned`].
+async fn resolve_stdio_index_ownership(
+    vault_path: &Path,
+    index_dir: &Path,
+) -> (IndexOwnership, Option<WorkerOwnershipLock>) {
+    let control_base_url = resolve_control_base_url();
+    if probe_matching_daemon(&control_base_url, vault_path)
+        .await
+        .is_some()
+    {
+        tracing::info!(
+            vault = %vault_path.display(),
+            control_url = %control_base_url,
+            "Detected running Notes daemon for vault; starting stdio MCP in ExternalDaemon mode"
+        );
+        return (IndexOwnership::ExternalDaemon, None);
+    }
+
+    let dir = index_dir.to_path_buf();
+    match tokio::task::spawn_blocking(move || WorkerOwnershipLock::try_acquire(&dir)).await {
+        Ok(Ok(Some(lock))) => (IndexOwnership::Owned, Some(lock)),
+        Ok(Ok(None)) => {
+            tracing::info!(
+                vault = %vault_path.display(),
+                index_dir = %index_dir.display(),
+                "Another process holds worker.lock for vault; starting stdio MCP in ExternalDaemon mode"
+            );
+            (IndexOwnership::ExternalDaemon, None)
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(
+                index_dir = %index_dir.display(),
+                error = %err,
+                "Failed to check worker.lock; falling back to Owned mode"
+            );
+            (IndexOwnership::Owned, None)
+        }
+        Err(err) => {
+            tracing::warn!(
+                index_dir = %index_dir.display(),
+                error = %err,
+                "worker.lock probe task panicked; falling back to Owned mode"
+            );
+            (IndexOwnership::Owned, None)
+        }
+    }
 }
 
 async fn query_index_status(

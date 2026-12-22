@@ -33,11 +33,12 @@ impl VaultWatcher {
     /// Start watching the vault directory.
     ///
     /// Spawns a background task that listens for file system events, updates
-    /// the graph index, and enqueues `Upsert`/`Delete` jobs on `index_worker`.
+    /// the graph index, and (when `index_worker` is `Some`) enqueues
+    /// `Upsert`/`Delete` jobs on `index_worker`.
     pub fn start(
         vault_path: PathBuf,
         graph: Arc<RwLock<GraphIndex>>,
-        index_worker: IndexWorkerHandle,
+        index_worker: Option<IndexWorkerHandle>,
     ) -> Result<Self, notify::Error> {
         let canonical_vault_path =
             std::fs::canonicalize(&vault_path).unwrap_or_else(|_| vault_path.clone());
@@ -123,7 +124,7 @@ async fn process_events(
     vault_path: PathBuf,
     canonical_vault_path: PathBuf,
     graph: Arc<RwLock<GraphIndex>>,
-    index_worker: IndexWorkerHandle,
+    index_worker: Option<IndexWorkerHandle>,
 ) {
     // Track file mtimes to detect real changes vs spurious events
     let mut mtime_cache: HashMap<PathBuf, SystemTime> = HashMap::new();
@@ -160,7 +161,7 @@ async fn process_events(
                         path,
                         &relative_path_str,
                         &graph,
-                        &index_worker,
+                        index_worker.as_ref(),
                         &mut mtime_cache,
                     )
                     .await;
@@ -187,7 +188,7 @@ async fn process_watcher_path(
     path: &Path,
     relative_path_str: &str,
     graph: &Arc<RwLock<GraphIndex>>,
-    index_worker: &IndexWorkerHandle,
+    index_worker: Option<&IndexWorkerHandle>,
     mtime_cache: &mut HashMap<PathBuf, SystemTime>,
 ) {
     match tokio::fs::symlink_metadata(path).await {
@@ -211,8 +212,10 @@ async fn process_watcher_path(
             if let Err(e) = update_file(relative_path_str, path, graph).await {
                 tracing::warn!("Failed to update index for {}: {}", path.display(), e);
             }
-            index_worker.enqueue_upsert(relative_path_str);
-            tracing::debug!("Enqueued search index upsert for: {}", relative_path_str);
+            if let Some(worker) = index_worker {
+                worker.enqueue_upsert(relative_path_str);
+                tracing::debug!("Enqueued search index upsert for: {}", relative_path_str);
+            }
         }
         Ok(_) => {
             // Ignore symlinks (preventing outside-vault escapes) and directories
@@ -227,8 +230,10 @@ async fn process_watcher_path(
             mtime_cache.remove(path);
 
             remove_file(relative_path_str, path, graph).await;
-            index_worker.enqueue_delete(relative_path_str);
-            tracing::debug!("Enqueued search index delete for: {}", relative_path_str);
+            if let Some(worker) = index_worker {
+                worker.enqueue_delete(relative_path_str);
+                tracing::debug!("Enqueued search index delete for: {}", relative_path_str);
+            }
         }
         Err(e) => {
             tracing::warn!("Failed to stat {} in watcher: {}", path.display(), e);
@@ -339,7 +344,7 @@ mod tests {
         let graph = Arc::new(RwLock::new(GraphIndex::new()));
         let (_index, worker) = spawn_test_worker(&vault, &index_dir).await;
 
-        let watcher = VaultWatcher::start(vault, graph, worker.clone());
+        let watcher = VaultWatcher::start(vault, graph, Some(worker.clone()));
         assert!(watcher.is_ok());
         worker.shutdown().await;
     }
@@ -403,7 +408,8 @@ mod tests {
         let graph = Arc::new(RwLock::new(GraphIndex::new()));
         let (index, worker) = spawn_test_worker(&vault, &index_dir).await;
 
-        let _watcher = VaultWatcher::start(vault.clone(), graph.clone(), worker.clone()).unwrap();
+        let _watcher =
+            VaultWatcher::start(vault.clone(), graph.clone(), Some(worker.clone())).unwrap();
 
         // Give OS watcher a brief moment to settle registration.
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -478,12 +484,19 @@ mod tests {
         let mut mtime_cache = HashMap::new();
 
         #[cfg(unix)]
-        process_watcher_path(&symlink_path, "escape.md", &graph, &worker, &mut mtime_cache).await;
+        process_watcher_path(
+            &symlink_path,
+            "escape.md",
+            &graph,
+            Some(&worker),
+            &mut mtime_cache,
+        )
+        .await;
         process_watcher_path(
             &vault.join("dir.md"),
             "dir.md",
             &graph,
-            &worker,
+            Some(&worker),
             &mut mtime_cache,
         )
         .await;

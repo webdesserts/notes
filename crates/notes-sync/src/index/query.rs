@@ -596,6 +596,10 @@ pub async fn retrieve(
 /// Internal state protected by [`std::sync::Mutex`] inside [`IndexHandle`].
 struct CachedIndexStore {
     store: IndexStore,
+    /// Last observed SQLite `PRAGMA data_version` on `store`, used to detect
+    /// external WAL commits from another process (`NotesSync.app`) and
+    /// invalidate cached vectors/metadata.
+    last_data_version: Option<i64>,
     /// Cached full chunk vector matrix (`chunks` + decoded `f32` vectors),
     /// lazily populated on semantic queries and invalidated on any mutation.
     cached_vectors: Option<Arc<ChunkVectorMatrix>>,
@@ -606,8 +610,10 @@ struct CachedIndexStore {
 
 impl CachedIndexStore {
     fn new(store: IndexStore) -> Self {
+        let last_data_version = store.data_version().ok();
         Self {
             store,
+            last_data_version,
             cached_vectors: None,
             cached_metadata: None,
         }
@@ -616,6 +622,56 @@ impl CachedIndexStore {
     fn invalidate_cache(&mut self) {
         self.cached_vectors = None;
         self.cached_metadata = None;
+    }
+
+    /// Check whether an external process committed a new SQLite generation
+    /// (`<index_dir>/current`) or a WAL write (`PRAGMA data_version`).
+    ///
+    /// Returns `Some(new_dim)` when the active generation store was reopened
+    /// and swapped so [`IndexHandle`] can refresh its cached `dim` atomic.
+    fn refresh_if_external_changed(&mut self) -> Option<usize> {
+        match self.store.try_reopen_current() {
+            Ok(Some(new_store)) => {
+                let old_gen = self.store.generation();
+                let new_gen = new_store.generation();
+                let new_dim = new_store.meta().dim;
+                tracing::info!(
+                    old_gen,
+                    new_gen,
+                    new_dim,
+                    "Reopened IndexStore after external generation swap"
+                );
+                self.store = new_store;
+                self.last_data_version = self.store.data_version().ok();
+                self.invalidate_cache();
+                return Some(new_dim);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "Skipping external generation refresh; continuing with current store"
+                );
+            }
+        }
+
+        match self.store.data_version() {
+            Ok(version) if self.last_data_version != Some(version) => {
+                tracing::debug!(
+                    prev = ?self.last_data_version,
+                    current = version,
+                    "Detected external SQLite WAL commit via PRAGMA data_version; invalidating cache"
+                );
+                self.last_data_version = Some(version);
+                self.invalidate_cache();
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::debug!(error = %err, "Failed to read SQLite PRAGMA data_version");
+            }
+        }
+
+        None
     }
 
     fn upsert_notes_batch(&mut self, notes: &[NoteIndexInput]) -> usize {
@@ -664,6 +720,7 @@ impl CachedIndexStore {
     ) -> Result<(u64, usize), IndexError> {
         let generation = self.store.commit_generation(staging, stale_gen_grace)?;
         let new_dim = self.store.meta().dim;
+        self.last_data_version = self.store.data_version().ok();
         self.invalidate_cache();
         Ok((generation, new_dim))
     }
@@ -671,6 +728,7 @@ impl CachedIndexStore {
     fn replace_store(&mut self, new_store: IndexStore) -> usize {
         let new_dim = new_store.meta().dim;
         self.store = new_store;
+        self.last_data_version = self.store.data_version().ok();
         self.invalidate_cache();
         new_dim
     }
@@ -748,8 +806,12 @@ impl IndexHandle {
     /// Read the active store's [`IndexMeta`] off the Tokio async worker thread.
     pub async fn meta(&self) -> Result<IndexMeta, IndexError> {
         let inner = Arc::clone(&self.inner);
+        let dim_atomic = Arc::clone(&self.dim);
         tokio::task::spawn_blocking(move || {
-            let guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(new_dim) = guard.refresh_if_external_changed() {
+                dim_atomic.store(new_dim, Ordering::Release);
+            }
             guard.store.meta().clone()
         })
         .await
@@ -761,8 +823,12 @@ impl IndexHandle {
     /// Read `(indexed_notes, indexed_chunks)` counts off the Tokio async worker thread.
     pub async fn counts(&self) -> Result<(usize, usize), IndexError> {
         let inner = Arc::clone(&self.inner);
+        let dim_atomic = Arc::clone(&self.dim);
         tokio::task::spawn_blocking(move || {
-            let guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(new_dim) = guard.refresh_if_external_changed() {
+                dim_atomic.store(new_dim, Ordering::Release);
+            }
             guard.store.count_notes_and_chunks()
         })
         .await
@@ -775,8 +841,12 @@ impl IndexHandle {
     /// off the Tokio async worker thread.
     pub async fn list_note_stats(&self) -> Result<Vec<StoredNoteStat>, IndexError> {
         let inner = Arc::clone(&self.inner);
+        let dim_atomic = Arc::clone(&self.dim);
         tokio::task::spawn_blocking(move || {
-            let guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(new_dim) = guard.refresh_if_external_changed() {
+                dim_atomic.store(new_dim, Ordering::Release);
+            }
             guard.store.list_note_stats()
         })
         .await
@@ -932,8 +1002,12 @@ impl IndexHandle {
         request: RetrievalRequest,
     ) -> Result<RetrievalOutcome, IndexError> {
         let inner = Arc::clone(&self.inner);
+        let dim_atomic = Arc::clone(&self.dim);
         tokio::task::spawn_blocking(move || {
             let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(new_dim) = guard.refresh_if_external_changed() {
+                dim_atomic.store(new_dim, Ordering::Release);
+            }
             let needs_vectors = query_embedding.is_some();
             let matrix = guard.matrix_for_query(needs_vectors)?;
             retrieve_with_matrix(
@@ -3416,5 +3490,155 @@ mod tests {
             resp.results.iter().any(|h| h.path == "plans/target.md"),
             "linked target note should still be recommended"
         );
+    }
+
+    #[tokio::test]
+    async fn cached_index_store_refreshes_on_external_wal_commit_and_generation_swap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let meta_v1 = IndexMeta::v2(
+            tmp.path().to_string_lossy(),
+            "test",
+            "test-model",
+            "fp-v1",
+            4,
+            1,
+            1,
+        );
+
+        // Writer (daemon) and reader (notes mcp io) open the same index_dir.
+        let writer = IndexHandle::new(IndexStore::open(tmp.path(), &meta_v1).unwrap());
+        let reader = IndexHandle::new(IndexStore::open(tmp.path(), &meta_v1).unwrap());
+
+        // Seed initial note via writer and warm reader's cached vectors.
+        let note_a = build_note_index_input(
+            "plans/a.md",
+            "# Alpha\n\nInitial alpha_signal_token content.\n",
+            Some(&[vec![1.0, 0.0, 0.0, 0.0]]),
+            4,
+            100,
+        );
+        writer.upsert_notes_batch(vec![note_a]).await.unwrap();
+        assert_eq!(reader.counts().await.unwrap(), (1, 1));
+
+        let graph = GraphIndex::new();
+        let snapshot = graph.snapshot();
+        let req_a = RetrievalRequest {
+            kind: RetrievalKind::Search,
+            query: "alpha_signal_token".to_string(),
+            seeds: Vec::new(),
+            exclude: Vec::new(),
+            exclude_sections: Vec::new(),
+            excluded_folders: Vec::new(),
+            include_folders: Vec::new(),
+            path_prefix: None,
+            limit: 5,
+            min_score: None,
+            rrf_k: 60.0,
+            debug: false,
+        };
+        let out_a = reader
+            .retrieve_with_query_embedding(
+                Arc::clone(&snapshot),
+                Some(vec![1.0, 0.0, 0.0, 0.0]),
+                None,
+                req_a,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out_a.results.len(), 1);
+        assert_eq!(out_a.results[0].path, "plans/a.md");
+
+        // 1. External WAL commit via writer: reader must observe via PRAGMA data_version.
+        let note_b = build_note_index_input(
+            "plans/b.md",
+            "# Beta\n\nFresh external_wal_token content.\n",
+            Some(&[vec![0.0, 1.0, 0.0, 0.0]]),
+            4,
+            200,
+        );
+        writer.upsert_notes_batch(vec![note_b]).await.unwrap();
+
+        let req_b = RetrievalRequest {
+            kind: RetrievalKind::Search,
+            query: "external_wal_token".to_string(),
+            seeds: Vec::new(),
+            exclude: Vec::new(),
+            exclude_sections: Vec::new(),
+            excluded_folders: Vec::new(),
+            include_folders: Vec::new(),
+            path_prefix: None,
+            limit: 5,
+            min_score: None,
+            rrf_k: 60.0,
+            debug: false,
+        };
+        let out_b = reader
+            .retrieve_with_query_embedding(
+                Arc::clone(&snapshot),
+                Some(vec![0.0, 1.0, 0.0, 0.0]),
+                None,
+                req_b,
+            )
+            .await
+            .unwrap();
+        assert!(
+            out_b.results.iter().any(|r| r.path == "plans/b.md"),
+            "reader must invalidate cached vectors on external WAL commit"
+        );
+        assert_eq!(reader.counts().await.unwrap(), (2, 2));
+
+        // 2. External generation swap via writer (new dim = 8, new generation = 2):
+        // reader must reopen generation 2, update dim(), and serve the new data.
+        let meta_v2 = IndexMeta {
+            model_fingerprint: "fp-v2".to_string(),
+            dim: 8,
+            ..meta_v1
+        };
+        let mut staging = writer.begin_rebuild_generation(meta_v2).await.unwrap();
+        let note_c = build_note_index_input(
+            "plans/c.md",
+            "# Gamma\n\nSwapped generation_two_token content.\n",
+            Some(&[vec![0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]]),
+            8,
+            300,
+        );
+        staging.upsert_note(&note_c).unwrap();
+        let new_gen = writer
+            .commit_generation(staging, Duration::from_secs(300))
+            .await
+            .unwrap();
+        assert_eq!(new_gen, 2);
+
+        let reader_meta = reader.meta().await.unwrap();
+        assert_eq!(reader_meta.generation, 2);
+        assert_eq!(reader_meta.dim, 8);
+        assert_eq!(reader.dim(), 8);
+        assert_eq!(reader.counts().await.unwrap(), (1, 1));
+
+        let req_c = RetrievalRequest {
+            kind: RetrievalKind::Search,
+            query: "generation_two_token".to_string(),
+            seeds: Vec::new(),
+            exclude: Vec::new(),
+            exclude_sections: Vec::new(),
+            excluded_folders: Vec::new(),
+            include_folders: Vec::new(),
+            path_prefix: None,
+            limit: 5,
+            min_score: None,
+            rrf_k: 60.0,
+            debug: false,
+        };
+        let out_c = reader
+            .retrieve_with_query_embedding(
+                snapshot,
+                Some(vec![0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                None,
+                req_c,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out_c.results.len(), 1);
+        assert_eq!(out_c.results[0].path, "plans/c.md");
     }
 }

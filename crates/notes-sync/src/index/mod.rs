@@ -26,8 +26,9 @@ pub use store::{
     ChunkIndexInput, ChunkVectorMatrix, DEFAULT_STALE_GEN_GRACE, FtsChunkHit, INDEX_SCHEMA_VERSION,
     IndexError, IndexMeta, IndexStore, LocalIndexStats, NoteIndexInput, SectionIndexInput,
     SectionLinkInput, StagingGeneration, StoredChunkMeta, StoredNoteStat, StoredSection,
-    StoredSectionLink, VECTOR_DTYPE_F16, archive_legacy_json_cache, content_hash_sha256_12,
-    decode_f16_to_f32, dot_product, encode_f16_normalized, vault_index_dir,
+    StoredSectionLink, VECTOR_DTYPE_F16, WorkerOwnershipLock, archive_legacy_json_cache,
+    content_hash_sha256_12, decode_f16_to_f32, dot_product, encode_f16_normalized,
+    vault_index_dir,
 };
 pub use worker::{
     DEFAULT_DEBOUNCE_WINDOW, DEFAULT_EMBED_BATCH_SIZE, INDEX_UPSERT_BATCH_SIZE, IndexState,

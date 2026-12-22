@@ -39,6 +39,11 @@ const DEFAULT_SQLITE_BUSY_TIMEOUT_MS: u32 = 5000;
 /// Exclusive advisory lock file coordinating generation swaps and cleanup.
 const INDEX_LOCK_FILE: &str = "index.lock";
 
+/// Persistent non-blocking advisory lock held for the lifetime of an active
+/// [`crate::index::IndexWorker`] so concurrent `notes mcp io` processes detect
+/// an active indexer without needing an HTTP daemon control socket.
+const WORKER_LOCK_FILE: &str = "worker.lock";
+
 /// Legacy JSON embedding cache filenames under `<vault>/.obsidian/`.
 const LEGACY_CACHE_FILENAMES: &[&str] = &[
     "memory-embedding-cache-v1.json",
@@ -504,6 +509,50 @@ impl IndexStore {
     /// Active generation number.
     pub fn generation(&self) -> u64 {
         self.meta.generation
+    }
+
+    /// Return SQLite's `PRAGMA data_version` counter for this connection.
+    ///
+    /// SQLite increments `data_version` whenever another connection commits a
+    /// write transaction to the database, enabling cheap cache-invalidation
+    /// checks for long-lived `ExternalDaemon` readers.
+    pub fn data_version(&self) -> Result<i64, IndexError> {
+        self.conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(|source| IndexError::Sqlite {
+                context: "read PRAGMA data_version",
+                source,
+            })
+    }
+
+    /// Inspect `<index_dir>/current` and, if another process has atomically
+    /// committed a newer (or different) generation, reopen that generation's
+    /// SQLite DB without acquiring `index.lock` or creating any new generation.
+    ///
+    /// Returns `Ok(None)` when already on the active generation or when no
+    /// valid `current` pointer / generation file exists yet (degrading
+    /// gracefully during an initial rebuild).
+    pub fn try_reopen_current(&self) -> Result<Option<Self>, IndexError> {
+        let Some((gen_num, filename)) = read_current_pointer(&self.index_dir)? else {
+            return Ok(None);
+        };
+        if gen_num == self.meta.generation {
+            return Ok(None);
+        }
+        let db_path = self.index_dir.join(&filename);
+        if !db_path.is_file() {
+            return Ok(None);
+        }
+        let conn = open_sqlite_connection(&db_path)?;
+        let Some(new_meta) = read_meta(&conn)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            index_dir: self.index_dir.clone(),
+            db_path,
+            meta: new_meta,
+            conn,
+        }))
     }
 
     /// Transactionally upsert a note, its sections, chunks (`chunks` + `chunks_fts`),
@@ -1489,6 +1538,53 @@ impl IndexFileLock {
 }
 
 impl Drop for IndexFileLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Persistent non-blocking OS file lock (`<index_dir>/worker.lock`) held for
+/// the lifetime of an active background indexer.
+///
+/// Automatically released by the OS on normal shutdown or unexpected crash.
+pub struct WorkerOwnershipLock {
+    file: File,
+}
+
+impl WorkerOwnershipLock {
+    /// Attempt to acquire `<index_dir>/worker.lock` without blocking.
+    ///
+    /// Returns `Ok(Some(lock))` if acquired, or `Ok(None)` if another process
+    /// (or handle) already holds the lock.
+    pub fn try_acquire(index_dir: &Path) -> Result<Option<Self>, IndexError> {
+        ensure_private_dir(index_dir)?;
+        let lock_path = index_dir.join(WORKER_LOCK_FILE);
+        let mut opts = OpenOptions::new();
+        opts.create(true).read(true).write(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&lock_path).map_err(|source| IndexError::Io {
+            context: "open worker.lock",
+            path: lock_path.clone(),
+            source,
+        })?;
+        set_private_file_perms(&lock_path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { file })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(source)) => Err(IndexError::Io {
+                context: "try_lock worker.lock",
+                path: lock_path,
+                source,
+            }),
+        }
+    }
+}
+
+impl Drop for WorkerOwnershipLock {
     fn drop(&mut self) {
         let _ = self.file.unlock();
     }
@@ -2850,5 +2946,41 @@ mod tests {
             let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn worker_ownership_lock_detects_contention_and_releases_on_drop() {
+        let tmp = TempDir::new().unwrap();
+        let lock1 = WorkerOwnershipLock::try_acquire(tmp.path())
+            .unwrap()
+            .expect("first try_acquire must succeed");
+
+        let second = WorkerOwnershipLock::try_acquire(tmp.path()).unwrap();
+        assert!(
+            second.is_none(),
+            "second try_acquire must return None while first lock is held"
+        );
+
+        drop(lock1);
+
+        let lock3 = WorkerOwnershipLock::try_acquire(tmp.path())
+            .unwrap()
+            .expect("try_acquire must succeed after first lock is dropped");
+        drop(lock3);
+    }
+
+    #[test]
+    fn try_reopen_current_degrades_gracefully_when_pointer_missing() {
+        let tmp = TempDir::new().unwrap();
+        let meta = sample_meta(4);
+        let store = IndexStore::open(tmp.path(), &meta).unwrap();
+
+        // Remove `current` pointer (simulating transient/missing pointer)
+        fs::remove_file(tmp.path().join(CURRENT_POINTER_FILE)).unwrap();
+
+        assert!(
+            store.try_reopen_current().unwrap().is_none(),
+            "missing current pointer must degrade gracefully to Ok(None)"
+        );
     }
 }
