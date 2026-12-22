@@ -38,7 +38,10 @@ pub const DEFAULT_ONNX_MAX_TOKENS: usize = 512;
 pub const DEFAULT_ONNX_DIM: usize = 384;
 
 /// Default batch size for background chunk embedding.
-pub const DEFAULT_EMBEDDING_BATCH_SIZE: usize = 16;
+///
+/// Kept at `1` so `local-onnx` executes each chunk at its exact token length
+/// without rectangular `[PAD]` inflation (`O(B * max(L)^2)` attention scratch).
+pub const DEFAULT_EMBEDDING_BATCH_SIZE: usize = 1;
 
 /// Vault folders excluded by default from `search`, `recommend`, and two-tier PPR:
 /// retired notes (`archive/`) and private notes (`private/`).
@@ -508,7 +511,7 @@ mod tests {
         assert_eq!(emb.provider, EmbeddingProviderKind::Candle);
         assert_eq!(emb.effective_model_id(), CANDLE_MINILM_MODEL_ID);
         assert_eq!(emb.effective_max_tokens(), 256);
-        assert_eq!(emb.batch_size, 16);
+        assert_eq!(emb.batch_size, 1);
         assert!(emb.validate().is_ok());
 
         assert_eq!(

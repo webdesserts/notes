@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, RwLock as StdRwLock};
 
 use async_trait::async_trait;
 use ndarray::{Array2, ArrayViewD, Axis};
+use ort::execution_providers::CPUExecutionProvider;
 use ort::session::Session;
 use ort::value::TensorRef;
 use sha2::{Digest, Sha256};
@@ -512,6 +513,14 @@ fn load_onnx_state(
         .map_err(|err| EmbeddingError::ModelLoad(format!("failed to create ORT builder: {err}")))?
         .with_intra_threads(intra_threads)
         .map_err(|err| EmbeddingError::ModelLoad(format!("failed to configure ORT threads: {err}")))?
+        .with_memory_pattern(false)
+        .map_err(|err| {
+            EmbeddingError::ModelLoad(format!("failed to disable ORT mem pattern: {err}"))
+        })?
+        .with_execution_providers([CPUExecutionProvider::default()
+            .with_arena_allocator(false)
+            .build()])
+        .map_err(|err| EmbeddingError::ModelLoad(format!("failed to configure ORT CPU EP: {err}")))?
         .commit_from_file(&files.model_path)
         .map_err(|err| {
             EmbeddingError::ModelLoad(format!(
@@ -953,5 +962,244 @@ mod tests {
             LocalOnnxProvider::new(DEFAULT_ONNX_MODEL_ID, tmp.path().to_path_buf(), 512, 0),
             Err(EmbeddingError::ModelLoad(_))
         ));
+    }
+
+    fn bench_model_dir() -> PathBuf {
+        if let Ok(dir) = std::env::var("NOTES_MODEL_DIR")
+            && !dir.is_empty()
+        {
+            return PathBuf::from(dir);
+        }
+        std::env::home_dir()
+            .expect("invariant: $HOME is set on local benchmark host")
+            .join(".local/state/notes/models/onnx-community--bge-small-en-v1.5-ONNX")
+    }
+
+    fn current_rss_bytes() -> u64 {
+        let pid = std::process::id().to_string();
+        let output = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid])
+            .output()
+            .expect("invariant: ps is available on macOS/Linux");
+        assert!(output.status.success(), "ps -o rss= failed");
+        let kib: u64 = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .expect("ps rss output should be an integer KiB count");
+        kib * 1024
+    }
+
+    fn format_mib(bytes: u64) -> f64 {
+        bytes as f64 / (1024.0 * 1024.0)
+    }
+
+    fn make_variable_length_chunks(count: usize) -> Vec<String> {
+        let base_sentences = [
+            "Hybrid search fuses lexical BM25 scores from SQLite FTS5 with dense cosine similarity via Reciprocal Rank Fusion.",
+            "ONNX Runtime allocates intermediate transformer attention tensors whose memory footprint scales quadratically with padded sequence length.",
+            "Knowledge graphs link evergreen architecture notes, project logs, and meeting transcripts using bidirectional wikilinks.",
+            "Local-first synchronization keeps encrypted vault state coherent across macOS desktops and Linux servers without cloud lock-in.",
+        ];
+        (0..count)
+            .map(|i| {
+                // Mix short (~20 tok), medium (~120 tok), and long (512+ tok) chunks
+                let repeats = match i % 10 {
+                    0 => 32, // forces 512-token truncation ceiling
+                    1 | 2 => 10,
+                    3..=5 => 4,
+                    _ => 1,
+                };
+                let mut text = format!("# Note {i}\n\n");
+                for r in 0..repeats {
+                    let s = base_sentences[(i + r) % base_sentences.len()];
+                    text.push_str(&format!("Section {r}: {s} (variant {i}-{r}). "));
+                }
+                text
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local bge-small-en-v1.5-ONNX weights; run in its own process with --release"]
+    async fn onnx_rss_and_throughput_benchmark() {
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        use std::time::{Duration, Instant};
+
+        let model_dir = bench_model_dir();
+        assert!(
+            model_dir.exists(),
+            "missing local ONNX model at {}",
+            model_dir.display()
+        );
+
+        let rss_before_load = current_rss_bytes();
+        let provider = LocalOnnxProvider::new(
+            DEFAULT_ONNX_MODEL_ID,
+            model_dir,
+            DEFAULT_ONNX_MAX_TOKENS,
+            DEFAULT_EMBEDDING_BATCH_SIZE,
+        )
+        .unwrap();
+
+        provider.initialize().await.unwrap();
+        let rss_after_init = current_rss_bytes();
+
+        let chunks = make_variable_length_chunks(200);
+        let chunk_refs: Vec<&str> = chunks.iter().map(String::as_str).collect();
+
+        let peak_rss = Arc::new(AtomicU64::new(rss_after_init));
+        let stop_sampling = Arc::new(AtomicBool::new(false));
+        let peak_clone = Arc::clone(&peak_rss);
+        let stop_clone = Arc::clone(&stop_sampling);
+        let sampler = std::thread::spawn(move || {
+            while !stop_clone.load(Ordering::Relaxed) {
+                let sample = current_rss_bytes();
+                peak_clone.fetch_max(sample, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+
+        let start = Instant::now();
+        let embeddings = provider.embed_documents(&chunk_refs).await.unwrap();
+        let elapsed = start.elapsed();
+
+        stop_sampling.store(true, Ordering::Relaxed);
+        sampler.join().unwrap();
+
+        let rss_peak = peak_rss.load(Ordering::Relaxed).max(current_rss_bytes());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let rss_steady = current_rss_bytes();
+
+        let chunks_per_sec = chunks.len() as f64 / elapsed.as_secs_f64();
+
+        assert_eq!(embeddings.len(), chunks.len());
+        println!(
+            "BENCH_RSS_BEFORE_LOAD_MIB={:.2}",
+            format_mib(rss_before_load)
+        );
+        println!("BENCH_RSS_AFTER_INIT_MIB={:.2}", format_mib(rss_after_init));
+        println!("BENCH_RSS_PEAK_MIB={:.2}", format_mib(rss_peak));
+        println!("BENCH_RSS_STEADY_2S_MIB={:.2}", format_mib(rss_steady));
+        println!("BENCH_ELAPSED_SECS={:.3}", elapsed.as_secs_f64());
+        println!("BENCH_THROUGHPUT_CHUNKS_PER_SEC={chunks_per_sec:.2}");
+
+        assert!(
+            format_mib(rss_steady) < 250.0,
+            "steady-state RSS {:.2} MiB exceeded 250 MiB standalone target",
+            format_mib(rss_steady)
+        );
+        assert!(
+            chunks_per_sec >= 60.0,
+            "throughput {chunks_per_sec:.2} chunks/s fell below 60 chunks/s floor"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local bge-small-en-v1.5-ONNX weights; run in its own process with --release"]
+    async fn onnx_vector_parity_vs_v070_baseline() {
+        let model_dir = bench_model_dir();
+        assert!(
+            model_dir.exists(),
+            "missing local ONNX model at {}",
+            model_dir.display()
+        );
+
+        let chunks = make_variable_length_chunks(32);
+        let chunk_refs: Vec<&str> = chunks.iter().map(String::as_str).collect();
+
+        // Candidate: v0.7.1 (arena OFF, mem_pattern OFF, batch_size = 1)
+        let candidate = LocalOnnxProvider::new(
+            DEFAULT_ONNX_MODEL_ID,
+            model_dir.clone(),
+            DEFAULT_ONNX_MAX_TOKENS,
+            DEFAULT_EMBEDDING_BATCH_SIZE,
+        )
+        .unwrap();
+        candidate.initialize().await.unwrap();
+        let candidate_fp = candidate.model_fingerprint().expect("candidate fingerprint");
+        let candidate_vecs = candidate.embed_documents(&chunk_refs).await.unwrap();
+
+        // Baseline: v0.7.0 (default ORT arena/mem_pattern ON, batch_size = 16)
+        let files = find_onnx_model_files_for_model(DEFAULT_ONNX_MODEL_ID, &model_dir)
+            .expect("baseline model files");
+        let config_bytes = files
+            .config_path
+            .as_ref()
+            .map(|p| fs::read(p).expect("read config.json"));
+        let raw_tok = fs::read_to_string(&files.tokenizer_path).expect("read tokenizer.json");
+        let (tokenizer, pad_token_id, patched_tok) =
+            load_tokenizer_from_str(&raw_tok, DEFAULT_ONNX_MAX_TOKENS).unwrap();
+        let baseline_fp = compute_model_fingerprint(
+            DEFAULT_ONNX_MODEL_ID,
+            DEFAULT_ONNX_MAX_TOKENS,
+            Some(BGE_QUERY_PREFIX),
+            config_bytes.as_deref(),
+            patched_tok.as_bytes(),
+            &files.model_path,
+        )
+        .unwrap();
+
+        let intra_threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 4))
+            .unwrap_or(2);
+        let baseline_session = Session::builder()
+            .unwrap()
+            .with_intra_threads(intra_threads)
+            .unwrap()
+            .commit_from_file(&files.model_path)
+            .unwrap();
+        let expects_token_type_ids = baseline_session
+            .inputs
+            .iter()
+            .any(|input| input.name == "token_type_ids");
+        let mut baseline_state = OnnxState {
+            session: baseline_session,
+            tokenizer,
+            pad_token_id,
+            expects_token_type_ids,
+            dim: DEFAULT_ONNX_DIM,
+            fingerprint: baseline_fp.clone(),
+        };
+
+        let mut baseline_vecs = Vec::with_capacity(chunks.len());
+        for batch in chunks.chunks(16) {
+            baseline_vecs.extend(run_onnx_batch(&mut baseline_state, batch).unwrap());
+        }
+
+        assert_eq!(
+            candidate_fp, baseline_fp,
+            "model_fingerprint must be byte-identical across v0.7.0 and v0.7.1"
+        );
+        assert_eq!(candidate_vecs.len(), baseline_vecs.len());
+
+        let mut min_cosine = f64::INFINITY;
+        let mut max_abs_diff = 0.0f32;
+        for (c, b) in candidate_vecs.iter().zip(baseline_vecs.iter()) {
+            assert_eq!(c.len(), b.len());
+            let mut dot = 0.0f64;
+            let mut nc = 0.0f64;
+            let mut nb = 0.0f64;
+            for (&x, &y) in c.iter().zip(b.iter()) {
+                dot += f64::from(x) * f64::from(y);
+                nc += f64::from(x) * f64::from(x);
+                nb += f64::from(y) * f64::from(y);
+                max_abs_diff = max_abs_diff.max((x - y).abs());
+            }
+            let cos = dot / (nc.sqrt() * nb.sqrt());
+            min_cosine = min_cosine.min(cos);
+        }
+
+        println!("PARITY_MIN_COSINE={min_cosine:.8}");
+        println!("PARITY_MAX_ABS_DIFF={max_abs_diff:.8}");
+        println!("PARITY_FINGERPRINT_MATCH=true ({candidate_fp})");
+
+        assert!(
+            min_cosine >= 0.99999,
+            "min cosine {min_cosine} < 0.99999"
+        );
+        assert!(
+            max_abs_diff < 1e-5,
+            "max_abs_diff {max_abs_diff} >= 1e-5"
+        );
     }
 }
