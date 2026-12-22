@@ -6,8 +6,11 @@ use std::collections::{HashMap, HashSet};
 use super::GraphIndex;
 use super::snapshot::{DEFAULT_EXCLUDED_FOLDERS, GraphSnapshot, W_CONTAIN_DOWN};
 
+#[allow(dead_code)]
 const DEFAULT_DAMPING: f64 = 0.85;
+#[allow(dead_code)]
 const DEFAULT_TOLERANCE: f64 = 1e-6;
+#[allow(dead_code)]
 const DEFAULT_MAX_ITER: usize = 100;
 
 /// Two-tier PPR damping factor (Plan §3.1.4).
@@ -343,6 +346,7 @@ pub fn ppr_two_tier(
 /// against `graph` before splitting on `#` from right to left. A `|alias`
 /// suffix is ignored. A path that does not exist resolves to nothing (it does
 /// not fall back to a name lookup).
+#[allow(dead_code)]
 pub fn resolve_note_ref(graph: &GraphIndex, note_ref: &str) -> Vec<String> {
     let trimmed = note_ref.trim();
     let without_scheme = trimmed.strip_prefix("notes:").unwrap_or(trimmed);
@@ -376,6 +380,7 @@ pub fn resolve_note_ref(graph: &GraphIndex, note_ref: &str) -> Vec<String> {
     Vec::new()
 }
 
+#[allow(dead_code)]
 fn resolve_note_ref_candidate(graph: &GraphIndex, candidate: &str) -> Vec<String> {
     let trimmed = candidate.trim().trim_start_matches('/');
     let stem = trimmed.strip_suffix(".md").unwrap_or(trimmed);
@@ -409,6 +414,7 @@ fn resolve_note_ref_candidate(graph: &GraphIndex, candidate: &str) -> Vec<String
 /// - Random walks start at the seed nodes (restart probability split evenly)
 /// - At each step: 85% follow random link, 15% restart at a seed
 /// - Iterate until convergence or max iterations
+#[allow(dead_code)]
 pub fn personalized_pagerank(graph: &GraphIndex, seed_paths: &[String]) -> HashMap<String, f64> {
     personalized_pagerank_with_params(
         graph,
@@ -420,6 +426,7 @@ pub fn personalized_pagerank(graph: &GraphIndex, seed_paths: &[String]) -> HashM
 }
 
 /// Compute Personalized PageRank with custom parameters.
+#[allow(dead_code)]
 pub fn personalized_pagerank_with_params(
     graph: &GraphIndex,
     seed_paths: &[String],

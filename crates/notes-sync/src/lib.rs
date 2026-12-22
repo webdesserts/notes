@@ -28,10 +28,14 @@ mod watcher;
 use notes_core::sections;
 use notes_core::storage;
 
+use app_config::{AppPaths, ResolveOptions};
+use config::NOTES_XDG_ENV_PREFIX;
 pub use config::{Config, DEFAULT_EXCLUDED_FOLDERS, EmbeddingConfig, EmbeddingProviderKind, SearchConfig};
 use embeddings::EmbeddingManager;
 use graph::GraphIndex;
+use index::{IndexMeta, IndexStore, vault_index_dir};
 use storage::FileStorage;
+use tokio::sync::Mutex;
 use watcher::VaultWatcher;
 
 /// Parameters for the GetNoteInfo tool
@@ -81,7 +85,10 @@ pub struct RecommendParams {
     /// Free text describing the current focus. [[wiki-links]] in it are used as seeds too.
     #[serde(default)]
     pub query: String,
-    /// Seed notes for graph proximity: relative paths (projects/X or projects/X.md) or note names. Seeds are never returned.
+    /// Optional additional free-form context text (combined with `query` for OR-mode FTS5 and semantic similarity).
+    #[serde(default)]
+    pub context_text: Option<String>,
+    /// Seed notes or sections for graph proximity: relative paths (`projects/X.md`), section refs (`projects/X.md#2.1`), or note names. Seeds are never returned.
     #[serde(default)]
     pub seeds: Vec<String>,
     /// Notes to leave out of the results: relative paths or note names (e.g. notes already open).
@@ -96,6 +103,12 @@ pub struct RecommendParams {
     /// Opt-in vault folders to include despite default exclusions (`archive/`, `private/`).
     #[serde(default)]
     pub include_folders: Vec<String>,
+    /// Minimum calibrated confidence threshold in `[0.0, 1.0]` (default `0.55`, or `0.35` for empty-query seed-only calls).
+    #[serde(default)]
+    pub min_score: Option<f32>,
+    /// Include per-signal breakdown (`signals`) in each returned hit.
+    #[serde(default)]
+    pub debug: bool,
 }
 
 /// Parameters for the ReadNote tool
@@ -210,10 +223,43 @@ pub struct SharedState {
     config: Arc<Config>,
     graph: Arc<RwLock<GraphIndex>>,
     embeddings: Arc<EmbeddingManager>,
+    index: Arc<Mutex<IndexStore>>,
     storage: Arc<FileStorage>,
     /// File watcher handle - kept alive for the lifetime of the shared state.
     #[allow(dead_code)]
     watcher: Option<Arc<VaultWatcher>>,
+}
+
+fn open_vault_index_store(
+    config: &Config,
+    embeddings: &EmbeddingManager,
+) -> Result<IndexStore, index::IndexError> {
+    let index_dir = match AppPaths::resolve_with(
+        "notes",
+        &ResolveOptions::new().env_prefix(NOTES_XDG_ENV_PREFIX),
+    ) {
+        Ok(paths) => vault_index_dir(paths.state_dir(), &config.vault_path),
+        Err(_) => config.vault_path.join(".obsidian").join("index-v2"),
+    };
+    let canonical_vault = std::fs::canonicalize(&config.vault_path)
+        .unwrap_or_else(|_| config.vault_path.clone())
+        .to_string_lossy()
+        .to_string();
+    let provider = embeddings.provider();
+    let dim = provider.dim().max(1);
+    let fingerprint = provider
+        .model_fingerprint()
+        .unwrap_or_else(|| format!("{}:{}", provider.provider_id(), provider.model_id()));
+    let meta = IndexMeta::v2(
+        canonical_vault,
+        provider.provider_id(),
+        provider.model_id(),
+        fingerprint,
+        dim,
+        1,
+        1,
+    );
+    IndexStore::open(&index_dir, &meta)
 }
 
 impl SharedState {
@@ -225,18 +271,21 @@ impl SharedState {
 
         let graph = Arc::new(RwLock::new(graph));
 
-        // Create embedding manager from config (with automatic fallback to Candle
-        // if `local-onnx` is selected before weights are downloaded).
+        // Create embedding manager from config (respecting `embeddings.provider = disabled`
+        // and falling back to Candle if `local-onnx` weights are absent).
         let embeddings = Arc::new(EmbeddingManager::from_config(
             &config.vault_path,
             &config.embeddings,
         ));
 
-        // Spawn background task to preload embeddings
-        // Server starts immediately - search will wait for model but not for preload
+        // Open per-vault SQLite v2 index store (`0700`/`0600`)
+        let index = Arc::new(Mutex::new(open_vault_index_store(&config, &embeddings)?));
+
+        // Spawn background task to populate the SQLite v2 section index
         {
             let graph_clone = graph.clone();
             let embeddings_clone = embeddings.clone();
+            let index_clone = index.clone();
             let vault_path = config.vault_path.clone();
 
             tokio::spawn(async move {
@@ -246,28 +295,19 @@ impl SharedState {
                     graph_read.all_paths().cloned().collect()
                 };
 
-                // Read files asynchronously without holding lock
-                let mut notes = Vec::with_capacity(paths.len());
-                for path in paths {
-                    let full_path = vault_path.join(&path);
-                    if let Ok(content) = tokio::fs::read_to_string(&full_path).await {
-                        notes.push((path, content));
-                    }
-                }
-
-                if !notes.is_empty() {
+                if !paths.is_empty() {
                     tracing::info!(
-                        "Preloading embeddings for {} notes in background...",
-                        notes.len()
+                        "Preloading v2 section index for {} notes in background...",
+                        paths.len()
                     );
-                    if let Err(e) = embeddings_clone.get_embeddings_batch(&notes).await {
-                        tracing::warn!(
-                            "Failed to preload embeddings: {}. First search will be slower.",
-                            e
-                        );
-                    } else {
-                        tracing::info!("Embeddings preloaded successfully");
-                    }
+                    tools::search::index_vault_into_store(
+                        &vault_path,
+                        &paths,
+                        &index_clone,
+                        &embeddings_clone,
+                    )
+                    .await;
+                    tracing::info!("v2 section index preload complete");
                 }
             });
         }
@@ -296,6 +336,7 @@ impl SharedState {
             config: Arc::new(config),
             graph,
             embeddings,
+            index,
             storage,
             watcher,
         })
@@ -339,6 +380,10 @@ impl MemoryServer {
         &self.shared.embeddings
     }
 
+    fn index(&self) -> &Arc<Mutex<IndexStore>> {
+        &self.shared.index
+    }
+
     fn storage(&self) -> &FileStorage {
         &self.shared.storage
     }
@@ -379,31 +424,45 @@ impl MemoryServer {
     }
 
     #[tool(
-        description = "Search for relevant notes using semantic similarity. Encodes the query and compares it against note embeddings. Excludes archive/ and private/ by default unless opted in via include_folders. Supports note references via wiki-links: [[Note Name]]"
+        description = "Search for relevant note sections using hybrid FTS5 lexical BM25, semantic embeddings, and auto-seeded two-tier Personalized PageRank. Returns dual-payload v2 structuredContent (schema_version: 2 with exact loadable section addresses) and concise Markdown. Excludes archive/ and private/ by default unless opted in via include_folders. Supports [[Note Name]] and [[Note#Heading]] wiki-link seeds."
     )]
     async fn search(&self, params: Parameters<SearchParams>) -> Result<CallToolResult, ErrorData> {
-        let graph = self.graph().read().await;
+        // Clone immutable Arc<GraphSnapshot> under read lock, then drop lock
+        // immediately before any SQLite, embedding, or PPR work.
+        let snapshot = {
+            let graph = self.graph().read().await;
+            graph.snapshot()
+        };
         tools::search::execute(
             &self.config().vault_path,
-            &graph,
+            snapshot,
+            self.index(),
             self.embeddings(),
+            &self.config().search,
             &params.0,
         )
         .await
     }
 
     #[tool(
-        description = "Recommend related notes for an agent's current focus. Combines semantic similarity to the query and seed notes with Personalized PageRank proximity to the seeds (score = semantic + 0.3 × graph). Returns JSON structured content {query, seeds, results: [{path, name, score, semantic, graph}]}; seeds, excluded notes, and archive/ + private/ (unless opted in via include_folders) are never returned."
+        description = "Recommend related note sections for an agent's current focus using hybrid FTS5 (OR-mode), semantic embeddings, and two-tier Personalized PageRank with calibrated Noisy-OR confidence (default min_score 0.55). Returns v2 structured content (schema_version: 2); seeds, excluded notes/sections, and archive/ + private/ (unless opted in via include_folders) are never returned."
     )]
     async fn recommend(
         &self,
         params: Parameters<RecommendParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let graph = self.graph().read().await;
+        // Clone immutable Arc<GraphSnapshot> under read lock, then drop lock
+        // immediately before any SQLite, embedding, or PPR work.
+        let snapshot = {
+            let graph = self.graph().read().await;
+            graph.snapshot()
+        };
         tools::search::recommend(
             &self.config().vault_path,
-            &graph,
+            snapshot,
+            self.index(),
             self.embeddings(),
+            &self.config().search,
             &params.0,
         )
         .await
@@ -656,10 +715,24 @@ mod tests {
     /// only sets up paths, no model load until `.initialize()`/first
     /// search), `FileStorage::new`, and no watcher.
     fn test_server(vault_path: &std::path::Path) -> super::MemoryServer {
+        let embeddings = std::sync::Arc::new(super::EmbeddingManager::disabled(vault_path));
+        let index_dir = vault_path.join(".obsidian").join("test-index-v2");
+        let meta = super::IndexMeta::v2(
+            vault_path.to_string_lossy(),
+            "test",
+            "test-v1",
+            "test-fp",
+            4,
+            1,
+            1,
+        );
+        let store = super::IndexStore::open(&index_dir, &meta)
+            .expect("test IndexStore should open in temp vault");
         let shared = super::SharedState {
             config: std::sync::Arc::new(super::Config::new(&vault_path.to_string_lossy())),
             graph: std::sync::Arc::new(tokio::sync::RwLock::new(super::GraphIndex::new())),
-            embeddings: std::sync::Arc::new(super::EmbeddingManager::new(vault_path)),
+            embeddings,
+            index: std::sync::Arc::new(tokio::sync::Mutex::new(store)),
             storage: std::sync::Arc::new(super::FileStorage::new(vault_path.to_path_buf())),
             watcher: None,
         };
@@ -1046,11 +1119,14 @@ mod tests {
             .expect("RecommendParams schema should have properties");
         for field in [
             "query",
+            "context_text",
             "seeds",
             "exclude",
             "exclude_sections",
             "limit",
             "include_folders",
+            "min_score",
+            "debug",
         ] {
             assert!(
                 recommend_props.contains_key(field),

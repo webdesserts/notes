@@ -1,119 +1,44 @@
-//! Search and recommend tools: semantic search with graph boosting.
+//! Search and recommend MCP tools backed by the unified section-level
+//! retrieval kernel ([`crate::index::query`]).
+//!
+//! - `search` returns a dual-payload `CallToolResult`: `schema_version: 2`
+//!   machine-readable JSON in `structured_content` AND concise Markdown in
+//!   `content` (calibrated confidence `0.87`, never `1%–3% relevant`).
+//! - `recommend` returns `CallToolResult::structured` (`schema_version: 2`).
 
-use anyhow::Result;
-use once_cell::sync::Lazy;
-use regex::Regex;
-use rmcp::model::{CallToolResult, Content, ErrorData};
-use serde::Serialize;
-use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
+
+use notes_core::{ChunkConfig, chunk_note};
+use rmcp::model::{CallToolResult, Content, ErrorData};
 use tokio::fs;
+use tokio::sync::Mutex;
 
-use super::common::normalize_vault_path;
-use crate::config::DEFAULT_EXCLUDED_FOLDERS;
+use crate::config::SearchConfig;
 use crate::embeddings::EmbeddingManager;
-use crate::graph::GraphIndex;
-use crate::graph::pagerank::{personalized_pagerank, resolve_note_ref};
+use crate::graph::GraphSnapshot;
+use crate::index::query::{
+    DEFAULT_RECOMMEND_LIMIT, DEFAULT_SEARCH_LIMIT, MAX_RECOMMEND_LIMIT, MAX_SEARCH_LIMIT,
+    NotesSearchResponse, RetrievalKind, RetrievalMode, RetrievalRequest, build_note_index_input,
+    encode_query_embedding_or_degrade, retrieve_with_query_embedding,
+};
+use crate::index::store::{IndexStore, NoteIndexInput};
 
-/// Regex for extracting [[wiki-links]] from query text
-static WIKI_LINK_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"\[\[([^\]]+)\]\]").expect("Invalid wiki-link regex"));
+/// Maximum number of chunks sent per embedding provider batch during on-demand
+/// vault indexing.
+const INDEX_EMBED_BATCH_SIZE: usize = 32;
 
-/// Regex for normalizing whitespace
-static WHITESPACE_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"\s+").expect("Invalid whitespace regex"));
-
-/// Default and maximum search result limits
-const DEFAULT_SEARCH_LIMIT: usize = 10;
-const MAX_SEARCH_LIMIT: usize = 50;
-const MIN_SIMILARITY: f32 = 0.3;
-
-/// Weight of the graph score in recommend's additive score
-const GRAPH_WEIGHT: f32 = 0.3;
-/// Number of top graph-proximity notes recommend considers besides the semantic matches
-const GRAPH_CANDIDATES: usize = 20;
-/// Normalize a folder prefix for opt-in matching (using shared vault-path
-/// normalization, ASCII-lowercased, with a single trailing `/`). Returns `None`
-/// for empty/root inputs so an empty string cannot bypass default exclusions.
-fn normalize_folder_prefix(raw: &str) -> Option<String> {
-    let normalized = normalize_vault_path(raw);
-    if normalized.is_empty() {
-        return None;
-    }
-    Some(format!("{}/", normalized.to_ascii_lowercase()))
-}
-
-/// Whether `path` (vault-relative) is excluded given `include_folders` opt-ins.
-fn is_path_excluded(path: &str, include_folders: &[String]) -> bool {
-    let normalized = normalize_vault_path(path).to_ascii_lowercase();
-    let default_excluded = DEFAULT_EXCLUDED_FOLDERS
-        .iter()
-        .any(|prefix| normalized.starts_with(prefix));
-    if !default_excluded {
-        return false;
-    }
-    !include_folders
-        .iter()
-        .filter_map(|folder| normalize_folder_prefix(folder))
-        .any(|prefix| normalized.starts_with(&prefix))
-}
-
-/// Whether `path` (vault-relative) matches an optional `path_prefix` filter.
-fn matches_path_prefix(path: &str, path_prefix: Option<&str>) -> bool {
-    let Some(raw) = path_prefix else {
-        return true;
-    };
-    let prefix = normalize_vault_path(raw).to_ascii_lowercase();
-    if prefix.is_empty() {
-        return true;
-    }
-    let path = normalize_vault_path(path).to_ascii_lowercase();
-    path == prefix
-        || path
-            .strip_prefix(&prefix)
-            .is_some_and(|rest| rest.starts_with('/'))
-}
-
-const DEFAULT_RECOMMEND_LIMIT: usize = 5;
-const MAX_RECOMMEND_LIMIT: usize = 20;
-
-/// Search result with scores
-#[derive(Debug)]
-struct SearchResult {
-    note_name: String,
-    path: String,
-    semantic_score: f32,
-    graph_score: f32,
-    final_score: f32,
-}
-
-/// One recommended note, as returned in recommend's structured content.
-#[derive(Debug, Serialize, PartialEq)]
-pub struct Recommendation {
-    pub path: String,
-    pub name: String,
-    pub score: f32,
-    pub semantic: f32,
-    pub graph: f32,
-}
-
-/// Everything a query needs, computed once per call.
-struct QueryContext {
-    /// Vault-relative paths the note references resolved to
-    seed_paths: Vec<String>,
-    /// (path, embedding) for every note in the vault
-    note_embeddings: Vec<(String, Vec<f32>)>,
-    /// None when there is neither text nor a resolvable reference
-    query_embedding: Option<Vec<f32>>,
-    /// Personalized PageRank from all seeds at once, keyed by path
-    graph_scores: HashMap<String, f64>,
-}
-
-/// Execute the Search tool.
+/// Execute the v2 `search` MCP tool.
+///
+/// Callers MUST clone `snapshot` under `graph.read().await` and drop the read
+/// lock BEFORE calling this function.
 pub async fn execute(
     vault_path: &Path,
-    graph: &GraphIndex,
+    snapshot: Arc<GraphSnapshot>,
+    store: &Mutex<IndexStore>,
     embeddings: &EmbeddingManager,
+    search_config: &SearchConfig,
     params: &crate::SearchParams,
 ) -> Result<CallToolResult, ErrorData> {
     let limit = params
@@ -126,865 +51,578 @@ pub async fn execute(
         limit,
         include_folders = params.include_folders.len(),
         has_path_prefix = params.path_prefix.is_some(),
-        "Starting search"
+        debug = params.debug,
+        "Starting v2 hybrid search"
     );
 
-    let (note_refs, remaining_text) = parse_query(&params.query);
-    let context = prepare(
-        vault_path,
-        graph,
-        embeddings,
-        &note_refs,
-        &remaining_text,
-        &params.include_folders,
-    )
-    .await?;
+    ensure_store_populated(vault_path, &snapshot, store, embeddings).await;
 
-    if context.note_embeddings.is_empty() {
-        return Ok(CallToolResult::success(vec![Content::text(
-            "No notes found in vault.",
-        )]));
-    }
-
-    let semantic: Vec<(String, f32)> = match &context.query_embedding {
-        Some(query_embedding) => context
-            .note_embeddings
-            .iter()
-            .map(|(path, embedding)| {
-                let score =
-                    EmbeddingManager::cosine_similarity(query_embedding, embedding).unwrap_or(0.0);
-                (path.clone(), score)
-            })
-            .collect(),
-        None => Vec::new(),
+    let request = RetrievalRequest {
+        kind: RetrievalKind::Search,
+        query: params.query.clone(),
+        seeds: Vec::new(),
+        exclude: Vec::new(),
+        exclude_sections: Vec::new(),
+        excluded_folders: search_config.excluded_folders.clone(),
+        include_folders: params.include_folders.clone(),
+        path_prefix: params.path_prefix.clone(),
+        limit,
+        min_score: None,
+        rrf_k: search_config.rrf_k as f64,
+        debug: params.debug,
     };
 
-    let results = rank_search_results(
-        &semantic,
-        &context.graph_scores,
-        &params.include_folders,
-        params.path_prefix.as_deref(),
-        limit,
-    );
+    // Compute query embedding asynchronously with zero locks held.
+    let (query_embedding, degraded_reason) =
+        encode_query_embedding_or_degrade(Some(embeddings), &request).await;
+
+    // Run synchronous SQLite FTS5 + cosine + 2-tier PPR + RRF under a short lock.
+    let outcome = {
+        let store_guard = store.lock().await;
+        retrieve_with_query_embedding(
+            &store_guard,
+            &snapshot,
+            query_embedding.as_deref(),
+            degraded_reason,
+            &request,
+        )
+        .map_err(|e| ErrorData::internal_error(format!("Search retrieval failed: {e}"), None))?
+    };
+
+    let response = outcome.into_search_response();
 
     tracing::info!(
-        results = results.len(),
-        top_score = results.first().map(|r| r.final_score).unwrap_or(0.0),
-        "Search complete"
+        results = response.results.len(),
+        mode = ?response.mode,
+        top_score = response.results.first().map(|r| r.score).unwrap_or(0.0),
+        "v2 hybrid search complete"
     );
 
-    // Format output
-    let output = format_results(&note_refs, &remaining_text, &results, params.debug);
+    let json = serde_json::to_value(&response).map_err(|e| {
+        ErrorData::internal_error(format!("Failed to serialize search response: {e}"), None)
+    })?;
+    let markdown = format_search_markdown(&response, params.debug);
 
-    Ok(CallToolResult::success(vec![Content::text(output)]))
+    Ok(CallToolResult {
+        content: vec![Content::text(markdown)],
+        structured_content: Some(json),
+        is_error: Some(false),
+        meta: None,
+    })
 }
 
-/// Filter, boost, sort, and truncate search candidates.
-fn rank_search_results(
-    semantic: &[(String, f32)],
-    graph_scores: &HashMap<String, f64>,
-    include_folders: &[String],
-    path_prefix: Option<&str>,
-    limit: usize,
-) -> Vec<SearchResult> {
-    let limit = limit.clamp(1, MAX_SEARCH_LIMIT);
-    let mut results: Vec<SearchResult> = semantic
-        .iter()
-        .filter(|(path, semantic_score)| {
-            *semantic_score >= MIN_SIMILARITY
-                && !is_path_excluded(path, include_folders)
-                && matches_path_prefix(path, path_prefix)
-        })
-        .map(|(path, semantic_score)| {
-            let graph_score = graph_scores.get(path).copied().unwrap_or(0.0) as f32;
-            // Apply multiplicative boost, capped at 100%
-            let final_score = (*semantic_score * (1.0 + graph_score)).min(1.0);
-            SearchResult {
-                note_name: note_name(path),
-                path: path.clone(),
-                semantic_score: *semantic_score,
-                graph_score,
-                final_score,
-            }
-        })
-        .collect();
-
-    results.sort_by(|a, b| {
-        b.final_score
-            .total_cmp(&a.final_score)
-            .then_with(|| a.path.cmp(&b.path))
-    });
-    results.truncate(limit);
-    results
-}
-
-/// Execute the Recommend tool.
+/// Execute the v2 `recommend` MCP tool.
 ///
-/// Seeds come from `seeds` plus any [[wiki-links]] in `query`. Candidates are the
-/// notes with semantic similarity >= MIN_SIMILARITY plus the top GRAPH_CANDIDATES
-/// by graph proximity; score = semantic + GRAPH_WEIGHT * graph (not capped).
-/// Seed notes, `exclude` (paths or names), and default-excluded folders
-/// (`archive/`, `private/` unless opted in via `include_folders`) never appear
-/// in the results.
+/// Callers MUST clone `snapshot` under `graph.read().await` and drop the read
+/// lock BEFORE calling this function.
 pub async fn recommend(
     vault_path: &Path,
-    graph: &GraphIndex,
+    snapshot: Arc<GraphSnapshot>,
+    store: &Mutex<IndexStore>,
     embeddings: &EmbeddingManager,
+    search_config: &SearchConfig,
     params: &crate::RecommendParams,
 ) -> Result<CallToolResult, ErrorData> {
-    let (mut note_refs, remaining_text) = parse_query(&params.query);
-    for seed in &params.seeds {
-        if !note_refs.contains(seed) {
-            note_refs.push(seed.clone());
-        }
-    }
     let limit = params
         .limit
         .unwrap_or(DEFAULT_RECOMMEND_LIMIT)
         .clamp(1, MAX_RECOMMEND_LIMIT);
 
-    // `params.exclude_sections` is intentionally a forward-compat no-op in N0 until Wave 1 N4b.
+    // Combine `query` and optional `context_text` cleanly.
+    let combined_query = combine_query_and_context(&params.query, params.context_text.as_deref());
+
     tracing::info!(
-        query_len = remaining_text.len(),
-        seeds = note_refs.len(),
+        query_len = combined_query.len(),
+        seeds = params.seeds.len(),
         exclude = params.exclude.len(),
         exclude_sections = params.exclude_sections.len(),
         include_folders = params.include_folders.len(),
-        "Starting recommend"
+        debug = params.debug,
+        "Starting v2 recommend"
     );
 
-    let context = prepare(
-        vault_path,
-        graph,
-        embeddings,
-        &note_refs,
-        &remaining_text,
-        &params.include_folders,
-    )
-    .await?;
+    ensure_store_populated(vault_path, &snapshot, store, embeddings).await;
 
-    let mut excluded: HashSet<String> = context.seed_paths.iter().cloned().collect();
-    for note_ref in &params.exclude {
-        excluded.extend(resolve_note_ref(graph, note_ref));
-    }
+    let min_score = params.min_score.map(|v| f64::from(v).clamp(0.0, 1.0));
 
-    let semantic: Vec<(String, f32)> = match &context.query_embedding {
-        Some(query_embedding) => context
-            .note_embeddings
-            .iter()
-            .map(|(path, embedding)| {
-                let score =
-                    EmbeddingManager::cosine_similarity(query_embedding, embedding).unwrap_or(0.0);
-                (path.clone(), score)
-            })
-            .collect(),
-        None => Vec::new(),
+    let request = RetrievalRequest {
+        kind: RetrievalKind::Recommend,
+        query: combined_query,
+        seeds: params.seeds.clone(),
+        exclude: params.exclude.clone(),
+        exclude_sections: params.exclude_sections.clone(),
+        excluded_folders: search_config.excluded_folders.clone(),
+        include_folders: params.include_folders.clone(),
+        path_prefix: None,
+        limit,
+        min_score,
+        rrf_k: search_config.rrf_k as f64,
+        debug: params.debug,
     };
 
-    let results = rank_recommendations(
-        &semantic,
-        &context.graph_scores,
-        &excluded,
-        &params.include_folders,
-        limit,
-    );
+    let (query_embedding, degraded_reason) =
+        encode_query_embedding_or_degrade(Some(embeddings), &request).await;
 
-    tracing::info!(results = results.len(), "Recommend complete");
+    let outcome = {
+        let store_guard = store.lock().await;
+        retrieve_with_query_embedding(
+            &store_guard,
+            &snapshot,
+            query_embedding.as_deref(),
+            degraded_reason,
+            &request,
+        )
+        .map_err(|e| ErrorData::internal_error(format!("Recommend retrieval failed: {e}"), None))?
+    };
 
-    Ok(CallToolResult::structured(serde_json::json!({
-        "query": remaining_text,
-        "seeds": context.seed_paths,
-        "results": results,
-    })))
-}
-
-/// Rank recommend candidates: (semantic >= MIN_SIMILARITY) ∪ (top GRAPH_CANDIDATES by graph).
-fn rank_recommendations(
-    semantic: &[(String, f32)],
-    graph_scores: &HashMap<String, f64>,
-    excluded: &HashSet<String>,
-    include_folders: &[String],
-    limit: usize,
-) -> Vec<Recommendation> {
-    let limit = limit.clamp(1, MAX_RECOMMEND_LIMIT);
-    let semantic_by_path: HashMap<&str, f32> = semantic
-        .iter()
-        .map(|(path, score)| (path.as_str(), *score))
-        .collect();
-
-    let mut candidates: HashSet<&str> = semantic
-        .iter()
-        .filter(|(_, score)| *score >= MIN_SIMILARITY)
-        .map(|(path, _)| path.as_str())
-        .collect();
-
-    let mut by_graph: Vec<(&str, f64)> = graph_scores
-        .iter()
-        .filter(|(path, _)| {
-            !excluded.contains(path.as_str()) && !is_path_excluded(path, include_folders)
-        })
-        .map(|(path, score)| (path.as_str(), *score))
-        .collect();
-    by_graph.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-    candidates.extend(
-        by_graph
-            .into_iter()
-            .take(GRAPH_CANDIDATES)
-            .map(|(path, _)| path),
-    );
-
-    let mut results: Vec<Recommendation> = candidates
-        .into_iter()
-        .filter(|path| !excluded.contains(*path) && !is_path_excluded(path, include_folders))
-        .map(|path| {
-            let semantic = semantic_by_path.get(path).copied().unwrap_or(0.0);
-            let graph = graph_scores.get(path).copied().unwrap_or(0.0) as f32;
-            Recommendation {
-                path: path.to_string(),
-                name: note_name(path),
-                score: semantic + GRAPH_WEIGHT * graph,
-                semantic,
-                graph,
-            }
-        })
-        .collect();
-
-    results.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| a.path.cmp(&b.path))
-    });
-    results.truncate(limit);
-    results
-}
-
-/// Resolve seed references while filtering out default-excluded folders unless opted in.
-fn resolve_seed_paths(
-    graph: &GraphIndex,
-    note_refs: &[String],
-    include_folders: &[String],
-) -> Vec<String> {
-    let mut seed_paths: Vec<String> = Vec::new();
-    for note_ref in note_refs {
-        for path in resolve_note_ref(graph, note_ref) {
-            if !is_path_excluded(&path, include_folders) && !seed_paths.contains(&path) {
-                seed_paths.push(path);
-            }
-        }
-    }
-    seed_paths
-}
-
-/// Resolve seeds, embed the vault and the query, and run PageRank once.
-async fn prepare(
-    vault_path: &Path,
-    graph: &GraphIndex,
-    embeddings: &EmbeddingManager,
-    note_refs: &[String],
-    remaining_text: &str,
-    include_folders: &[String],
-) -> Result<QueryContext, ErrorData> {
-    let seed_paths = resolve_seed_paths(graph, note_refs, include_folders);
-
-    let notes = get_all_notes(vault_path, graph).await;
+    let response = outcome.into_recommend_response();
 
     tracing::info!(
-        vault_notes = notes.len(),
-        wiki_links = note_refs.len(),
-        seeds = seed_paths.len(),
-        "Computing embeddings"
+        results = response.results.len(),
+        mode = ?response.mode,
+        "v2 recommend complete"
     );
 
-    let note_embeddings = if notes.is_empty() {
-        Vec::new()
-    } else {
-        embeddings.get_embeddings_batch(&notes).await.map_err(|e| {
-            ErrorData::internal_error(format!("Failed to compute embeddings: {}", e), None)
-        })?
-    };
-
-    let query_embedding = build_query_embedding(
-        embeddings,
-        &note_embeddings,
-        &seed_paths,
-        note_refs,
-        remaining_text,
-    )
-    .await
-    .map_err(|e| {
-        ErrorData::internal_error(format!("Failed to build query embedding: {}", e), None)
+    let json = serde_json::to_value(&response).map_err(|e| {
+        ErrorData::internal_error(format!("Failed to serialize recommend response: {e}"), None)
     })?;
 
-    let graph_scores = if seed_paths.is_empty() {
-        HashMap::new()
-    } else {
-        personalized_pagerank(graph, &seed_paths)
+    Ok(CallToolResult::structured(json))
+}
+
+/// Populate `store` from `paths` on disk, chunking with `notes_core::chunk_note`
+/// and embedding chunks via `embeddings` (gracefully falling back to unit
+/// vectors if embeddings are disabled or fail, so FTS5 + graph still work).
+pub async fn index_vault_into_store(
+    vault_path: &Path,
+    paths: &[String],
+    store: &Mutex<IndexStore>,
+    embeddings: &EmbeddingManager,
+) {
+    if paths.is_empty() {
+        return;
+    }
+
+    let dim = {
+        let guard = store.lock().await;
+        guard.meta().dim
     };
 
-    Ok(QueryContext {
-        seed_paths,
-        note_embeddings,
-        query_embedding,
-        graph_scores,
-    })
-}
-
-/// Parse wiki-links from query string.
-fn parse_query(query: &str) -> (Vec<String>, String) {
-    let mut note_refs = Vec::new();
-    let mut remaining = query.to_string();
-
-    // Find all [[wiki-links]] using pre-compiled regex
-    for cap in WIKI_LINK_RE.captures_iter(query) {
-        if let Some(m) = cap.get(1) {
-            // Extract note name (handle aliases like [[Note|alias]])
-            let note_ref = m.as_str();
-            let note_name = note_ref.split('|').next().unwrap_or(note_ref);
-            note_refs.push(note_name.to_string());
-        }
-    }
-
-    // Remove wiki-links from remaining text
-    remaining = WIKI_LINK_RE.replace_all(&remaining, "").to_string();
-    remaining = remaining.trim().to_string();
-
-    // Normalize whitespace using pre-compiled regex
-    remaining = WHITESPACE_RE.replace_all(&remaining, " ").to_string();
-
-    (note_refs, remaining)
-}
-
-/// Build the query embedding: the average of the seed notes' cached embeddings
-/// and the embedding of the remaining text.
-///
-/// Seed embeddings come straight from the vault batch (keyed by path), so seeds
-/// are never re-read or re-embedded. If no reference resolved and there is no
-/// text, the reference names themselves are embedded.
-async fn build_query_embedding(
-    embeddings: &EmbeddingManager,
-    note_embeddings: &[(String, Vec<f32>)],
-    seed_paths: &[String],
-    note_refs: &[String],
-    remaining_text: &str,
-) -> Result<Option<Vec<f32>>> {
-    let mut vectors: Vec<Vec<f32>> = note_embeddings
-        .iter()
-        .filter(|(path, _)| seed_paths.contains(path))
-        .map(|(_, embedding)| embedding.clone())
-        .collect();
-
-    // The remaining text, else (when no seed resolved) the reference names.
-    let mut query_texts: Vec<String> = Vec::new();
-    if !remaining_text.is_empty() {
-        query_texts.push(remaining_text.to_string());
-    } else if vectors.is_empty() && !note_refs.is_empty() {
-        query_texts.push(note_refs.join(" "));
-    }
-
-    // Query embeddings are encoded explicitly and never written to the note
-    // cache: they are ephemeral, not content-addressed by note path.
-    if !query_texts.is_empty() {
-        vectors.extend(embeddings.encode_query_texts(&query_texts).await?);
-    }
-
-    Ok(average(&vectors))
-}
-
-/// Element-wise mean of embeddings, `None` for an empty list, zero-length
-/// vectors, or mismatched dimensions.
-fn average(vectors: &[Vec<f32>]) -> Option<Vec<f32>> {
-    let dim = vectors.first()?.len();
-    if dim == 0 || vectors.iter().any(|v| v.len() != dim) {
-        return None;
-    }
-    let mut combined = vec![0.0; dim];
-    for vector in vectors {
-        for (sum, val) in combined.iter_mut().zip(vector) {
-            *sum += val;
-        }
-    }
-    for val in &mut combined {
-        *val /= vectors.len() as f32;
-    }
-    Some(combined)
-}
-
-/// Get all markdown notes in the vault.
-async fn get_all_notes(vault_path: &Path, graph: &GraphIndex) -> Vec<(String, String)> {
-    let mut notes = Vec::new();
-
-    for rel_path in graph.all_paths() {
+    // Read files asynchronously without holding any lock.
+    let mut prepared: Vec<(String, String, i64, Vec<String>)> = Vec::with_capacity(paths.len());
+    for rel_path in paths {
         let full_path = vault_path.join(rel_path);
-        if let Ok(content) = fs::read_to_string(&full_path).await {
-            notes.push((rel_path.clone(), content));
-        }
+        let Ok(content) = fs::read_to_string(&full_path).await else {
+            continue;
+        };
+        let mtime_ns = fs::metadata(&full_path)
+            .await
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as i64)
+            .unwrap_or(0);
+
+        let chunking = chunk_note(rel_path, None, &content, &ChunkConfig::default());
+        let chunk_texts: Vec<String> = chunking.chunks.into_iter().map(|c| c.text).collect();
+        prepared.push((rel_path.clone(), content, mtime_ns, chunk_texts));
     }
 
-    notes
-}
+    let mut inputs: Vec<NoteIndexInput> = Vec::with_capacity(prepared.len());
+    let mut embeddings_active = embeddings.is_enabled();
 
-/// Note name (file stem) of a vault-relative path.
-fn note_name(path: &str) -> String {
-    Path::new(path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default()
-        .to_string()
-}
-
-/// Format search results for output.
-fn format_results(
-    note_refs: &[String],
-    remaining_text: &str,
-    results: &[SearchResult],
-    debug: bool,
-) -> String {
-    let mut output = String::from("# Search Results\n\n");
-
-    // Show what we're searching for
-    if !note_refs.is_empty() || !remaining_text.is_empty() {
-        output.push_str("Searching using: ");
-        let parts: Vec<String> = note_refs
-            .iter()
-            .map(|n| format!("[[{}]]", n))
-            .chain(if remaining_text.is_empty() {
-                None
-            } else {
-                Some(format!("\"{}\"", remaining_text))
-            })
-            .collect();
-        output.push_str(&parts.join(", "));
-        output.push_str("\n\n");
-    }
-
-    if results.is_empty() {
-        output.push_str("No relevant notes found.\n");
-        return output;
-    }
-
-    output.push_str(&format!("Found {} relevant notes:\n\n", results.len()));
-
-    for (i, result) in results.iter().enumerate() {
-        let percent = (result.final_score * 100.0) as i32;
-        output.push_str(&format!(
-            "{}. **[[{}]]** ({}% relevant)\n",
-            i + 1,
-            result.note_name,
-            percent
-        ));
-
-        if debug {
-            let semantic_pct = (result.semantic_score * 100.0) as i32;
-            let graph_pct = (result.graph_score * 100.0) as i32;
-
-            output.push_str(&format!("   - Semantic: {}%\n", semantic_pct));
-            output.push_str(&format!("   - Graph: {}%\n", graph_pct));
-
-            // Show boost calculation
-            if result.graph_score > 0.0 {
-                let boosted = result.semantic_score * (1.0 + result.graph_score);
-                if boosted > 1.0 {
-                    output.push_str(&format!(
-                        "   - Boost: {}% × {:.2} = {:.0}% (capped at 100%)\n",
-                        semantic_pct,
-                        1.0 + result.graph_score,
-                        boosted * 100.0
-                    ));
-                } else {
-                    output.push_str(&format!(
-                        "   - Boost: {}% × {:.2} = {}%\n",
-                        semantic_pct,
-                        1.0 + result.graph_score,
-                        percent
-                    ));
+    for (rel_path, content, mtime_ns, chunk_texts) in prepared {
+        let chunk_embeddings = if embeddings_active && !chunk_texts.is_empty() {
+            match encode_chunks_batched(embeddings, &chunk_texts).await {
+                Ok(vecs) => Some(vecs),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Chunk embedding failed during vault indexing; continuing with lexical-only index"
+                    );
+                    embeddings_active = false;
+                    None
                 }
             }
-        }
+        } else {
+            None
+        };
 
-        output.push_str(&format!("   - Path: `{}`\n", result.path));
-        output.push('\n');
+        let input = build_note_index_input(
+            &rel_path,
+            &content,
+            chunk_embeddings.as_deref(),
+            dim,
+            mtime_ns,
+        );
+        inputs.push(input);
     }
 
-    output.push_str("*Use ReadNote to view note contents*\n");
+    let mut guard = store.lock().await;
+    for note in &inputs {
+        if let Err(err) = guard.upsert_note(note) {
+            tracing::warn!(path = %note.path, error = %err, "Failed to upsert note into IndexStore");
+        }
+    }
+}
 
-    output
+async fn ensure_store_populated(
+    vault_path: &Path,
+    snapshot: &GraphSnapshot,
+    store: &Mutex<IndexStore>,
+    embeddings: &EmbeddingManager,
+) {
+    if snapshot.note_count() == 0 {
+        return;
+    }
+    let is_empty = {
+        let guard = store.lock().await;
+        guard
+            .list_note_stats()
+            .map(|stats| stats.is_empty())
+            .unwrap_or(false)
+    };
+    if is_empty {
+        let paths: Vec<String> = snapshot.notes().iter().map(|n| n.path.clone()).collect();
+        index_vault_into_store(vault_path, &paths, store, embeddings).await;
+    }
+}
+
+async fn encode_chunks_batched(
+    embeddings: &EmbeddingManager,
+    texts: &[String],
+) -> anyhow::Result<Vec<Vec<f32>>> {
+    let mut out = Vec::with_capacity(texts.len());
+    for batch in texts.chunks(INDEX_EMBED_BATCH_SIZE) {
+        let refs: Vec<&str> = batch.iter().map(String::as_str).collect();
+        let vecs = embeddings.encode_documents(&refs).await?;
+        out.extend(vecs);
+    }
+    Ok(out)
+}
+
+fn combine_query_and_context(query: &str, context_text: Option<&str>) -> String {
+    let q = query.trim();
+    let ctx = context_text.map(str::trim).unwrap_or("");
+    match (q.is_empty(), ctx.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => q.to_string(),
+        (true, false) => ctx.to_string(),
+        (false, false) => format!("{q} {ctx}"),
+    }
+}
+
+/// Format concise, human-readable Markdown for v2 `search` `content` payload.
+///
+/// Displays calibrated confidence (`0.87`, never `1%–3% relevant`), exact
+/// loadable `address`, heading `section_path`, `Lstart..end`, and snippet, plus
+/// per-signal diagnostic lines when `debug: true`.
+pub fn format_search_markdown(response: &NotesSearchResponse, debug: bool) -> String {
+    let mut out = String::from("# Search Results\n\n");
+
+    if !response.query.is_empty() {
+        out.push_str(&format!("Query: \"{}\"", response.query));
+        if response.mode == RetrievalMode::DegradedLexical {
+            out.push_str(" *(degraded lexical + graph mode)*");
+        }
+        out.push_str("\n\n");
+    }
+
+    if response.results.is_empty() {
+        out.push_str("No relevant notes found.\n");
+        return out;
+    }
+
+    out.push_str(&format!(
+        "Found {} relevant section{}:\n\n",
+        response.results.len(),
+        if response.results.len() == 1 { "" } else { "s" }
+    ));
+
+    for (idx, hit) in response.results.iter().enumerate() {
+        out.push_str(&format!(
+            "{}. **[[{}]]** — `{}` ({:.2})\n",
+            idx + 1,
+            hit.title,
+            hit.address,
+            hit.score
+        ));
+        if let Some(section_path) = hit.section_path.as_deref() {
+            out.push_str(&format!(
+                "   - Section: {} (L{}..{})\n",
+                section_path, hit.start_line, hit.end_line
+            ));
+        } else {
+            out.push_str(&format!(
+                "   - Lines: L{}..{}\n",
+                hit.start_line, hit.end_line
+            ));
+        }
+        if !hit.snippet.is_empty() {
+            out.push_str(&format!("   - Snippet: {}\n", hit.snippet));
+        }
+        if debug && let Some(signals) = &hit.signals {
+            out.push_str(&format!(
+                "   - Signals: lex={:.3} (rank {:?}), sem={:.3} (rank {:?}), graph={:.3} (rank {:?}), rrf={:.5}\n",
+                signals.lexical_bm25,
+                signals.lexical_rank,
+                signals.semantic_cosine,
+                signals.semantic_rank,
+                signals.graph_ppr,
+                signals.graph_rank,
+                signals.rrf
+            ));
+        }
+        out.push('\n');
+    }
+
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::embeddings::provider::{EmbeddingError, EmbeddingProvider};
+    use crate::graph::GraphIndex;
+    use crate::index::store::IndexMeta;
+    use async_trait::async_trait;
+    use serde_json::Value;
 
-    #[test]
-    fn test_parse_query_single_note() {
-        let (refs, remaining) = parse_query("[[TypeScript]]");
-        assert_eq!(refs, vec!["TypeScript"]);
-        assert_eq!(remaining, "");
+    /// Deterministic keyword-axis mock embedding provider for tool-level tests.
+    struct KeywordMockProvider {
+        dim: usize,
     }
 
-    #[test]
-    fn test_parse_query_multiple_notes() {
-        let (refs, remaining) = parse_query("[[TypeScript]] [[Projects]]");
-        assert_eq!(refs, vec!["TypeScript", "Projects"]);
-        assert_eq!(remaining, "");
+    impl KeywordMockProvider {
+        fn new() -> Self {
+            Self { dim: 4 }
+        }
+
+        fn vector_for(&self, text: &str) -> Vec<f32> {
+            let lower = text.to_ascii_lowercase();
+            let mut v = vec![0.05f32; self.dim];
+            if lower.contains("pagerank") || lower.contains("graph") {
+                v[0] += 1.0;
+            }
+            if lower.contains("sqlite") || lower.contains("fts5") {
+                v[1] += 1.0;
+            }
+            if lower.contains("cooking") || lower.contains("pasta") {
+                v[2] += 1.0;
+            }
+            if lower.contains("secret") || lower.contains("archive") {
+                v[3] += 1.0;
+            }
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            v.into_iter().map(|x| x / norm).collect()
+        }
     }
 
-    #[test]
-    fn test_parse_query_mixed() {
-        let (refs, remaining) = parse_query("type safety in [[TypeScript]]");
-        assert_eq!(refs, vec!["TypeScript"]);
-        assert_eq!(remaining, "type safety in");
+    #[async_trait]
+    impl EmbeddingProvider for KeywordMockProvider {
+        fn provider_id(&self) -> &'static str {
+            "mock-keyword"
+        }
+        fn model_id(&self) -> &str {
+            "mock-keyword-v1"
+        }
+        fn dim(&self) -> usize {
+            self.dim
+        }
+        fn max_tokens(&self) -> usize {
+            512
+        }
+        fn model_fingerprint(&self) -> Option<String> {
+            Some("mock-keyword-fp".to_string())
+        }
+        async fn initialize(&self) -> Result<(), EmbeddingError> {
+            Ok(())
+        }
+        async fn embed_query(&self, text: &str) -> Result<Vec<f32>, EmbeddingError> {
+            Ok(self.vector_for(text))
+        }
+        async fn embed_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+            Ok(texts.iter().map(|t| self.vector_for(t)).collect())
+        }
     }
 
-    #[test]
-    fn test_parse_query_with_alias() {
-        let (refs, remaining) = parse_query("[[Note Name|alias]]");
-        assert_eq!(refs, vec!["Note Name"]);
-        assert_eq!(remaining, "");
-    }
+    async fn setup_fixture() -> (
+        tempfile::TempDir,
+        Arc<GraphSnapshot>,
+        Mutex<IndexStore>,
+        EmbeddingManager,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        let index_dir = dir.path().join("index");
+        fs::create_dir_all(vault.join("plans")).await.unwrap();
+        fs::create_dir_all(vault.join("archive")).await.unwrap();
+        fs::create_dir_all(vault.join("private")).await.unwrap();
+        fs::create_dir_all(vault.join("personal")).await.unwrap();
 
-    #[test]
-    fn test_parse_query_plain_text() {
-        let (refs, remaining) = parse_query("just plain text");
-        assert!(refs.is_empty());
-        assert_eq!(remaining, "just plain text");
-    }
-
-    fn semantic(entries: &[(&str, f32)]) -> Vec<(String, f32)> {
-        entries.iter().map(|(p, s)| (p.to_string(), *s)).collect()
-    }
-
-    fn graph(entries: &[(&str, f64)]) -> HashMap<String, f64> {
-        entries.iter().map(|(p, s)| (p.to_string(), *s)).collect()
-    }
-
-    #[test]
-    fn test_rank_adds_graph_only_candidates() {
-        let sem = semantic(&[("a.md", 0.6), ("b.md", 0.1)]);
-        let gr = graph(&[("b.md", 1.0)]);
-        let results = rank_recommendations(&sem, &gr, &HashSet::new(), &[], 5);
-
-        let paths: Vec<&str> = results.iter().map(|r| r.path.as_str()).collect();
-        assert_eq!(paths, vec!["a.md", "b.md"]);
-        assert!((results[1].score - (0.1 + GRAPH_WEIGHT)).abs() < 1e-6);
-        assert_eq!(results[1].name, "b");
-    }
-
-    #[test]
-    fn test_rank_scores_are_uncapped_and_ordered() {
-        let sem = semantic(&[("x/a.md", 0.9), ("b.md", 0.95)]);
-        let gr = graph(&[("x/a.md", 1.0), ("b.md", 0.1)]);
-        let results = rank_recommendations(&sem, &gr, &HashSet::new(), &[], 5);
-
-        assert_eq!(results[0].path, "x/a.md");
-        assert!(results[0].score > 1.0);
-        assert!(results[0].score > results[1].score);
-    }
-
-    #[test]
-    fn test_rank_excludes_and_limits() {
-        let sem = semantic(&[("a.md", 0.9), ("b.md", 0.8), ("c.md", 0.7), ("d.md", 0.2)]);
-        let gr = graph(&[("seed.md", 1.0), ("a.md", 0.5)]);
-        let excluded: HashSet<String> = ["seed.md", "a.md"].iter().map(|s| s.to_string()).collect();
-        let results = rank_recommendations(&sem, &gr, &excluded, &[], 2);
-
-        let paths: Vec<&str> = results.iter().map(|r| r.path.as_str()).collect();
-        assert_eq!(paths, vec!["b.md", "c.md"]);
-    }
-
-    #[test]
-    fn test_rank_skips_archive_and_private_but_keeps_personal() {
-        let sem = semantic(&[
-            ("archive/old.md", 0.95),
-            ("private/secret.md", 0.92),
-            ("personal/notes/2025.md", 0.9),
-            ("projects/live.md", 0.6),
-            ("knowledge/private/notes.md", 0.5),
-        ]);
-        let gr = graph(&[
-            ("archive/README.md", 1.0),
-            ("private/diary.md", 1.0),
-            ("personal/misc/x.md", 0.8),
-            ("projects/live.md", 0.2),
-        ]);
-        let results = rank_recommendations(&sem, &gr, &HashSet::new(), &[], 5);
-
-        let paths: Vec<&str> = results.iter().map(|r| r.path.as_str()).collect();
-        assert_eq!(
-            paths,
-            vec![
-                "personal/notes/2025.md",
-                "projects/live.md",
-                "knowledge/private/notes.md",
-                "personal/misc/x.md",
-            ]
-        );
-    }
-
-    #[test]
-    fn test_rank_recommendations_include_folders_opt_in() {
-        let sem = semantic(&[
-            ("archive/old.md", 0.95),
-            ("private/secret.md", 0.9),
-            ("projects/live.md", 0.6),
-        ]);
-        let gr = graph(&[("archive/README.md", 1.0), ("private/diary.md", 1.0)]);
-
-        let results = rank_recommendations(&sem, &gr, &HashSet::new(), &["archive".to_string()], 5);
-        let paths: Vec<&str> = results.iter().map(|r| r.path.as_str()).collect();
-        assert_eq!(
-            paths,
-            vec!["archive/old.md", "projects/live.md", "archive/README.md"]
-        );
-    }
-
-    #[test]
-    fn test_rank_search_excludes_archive_and_private_but_keeps_personal() {
-        let sem = semantic(&[
-            ("archive/old.md", 0.95),
-            ("private/secret.md", 0.92),
-            ("personal/goals.md", 0.85),
-            ("plans/search.md", 0.7),
-        ]);
-        let results = rank_search_results(&sem, &HashMap::new(), &[], None, 10);
-        let paths: Vec<&str> = results.iter().map(|r| r.path.as_str()).collect();
-        assert_eq!(paths, vec!["personal/goals.md", "plans/search.md"]);
-    }
-
-    #[test]
-    fn test_rank_search_include_folders_and_path_prefix_and_limit() {
-        let sem = semantic(&[
-            ("archive/old.md", 0.95),
-            ("archive/journal/2025.md", 0.93),
-            ("private/secret.md", 0.92),
-            ("plans/a.md", 0.8),
-            ("plans/sub/b.md", 0.75),
-            ("plans-old/c.md", 0.9),
-        ]);
-
-        // Opt into archive/ (normalizing missing trailing slash); private/ stays excluded
-        let with_archive =
-            rank_search_results(&sem, &HashMap::new(), &["archive".to_string()], None, 10);
-        let paths: Vec<&str> = with_archive.iter().map(|r| r.path.as_str()).collect();
-        assert_eq!(
-            paths,
-            vec![
+        let files = [
+            (
+                "plans/search.md",
+                "---\ntitle: Unified Search\n---\n\n# Overview\n\nHigh-level intro to search architecture.\n\n## Two-Tier PPR\n\nPersonalized pagerank over graph sections with hub-dampened containment edges.\n\n## SQLite FTS5\n\nFull-text search using SQLite FTS5 and BM25 saturation.\n",
+            ),
+            (
+                "plans/neighbor.md",
+                "# Graph Neighbor\n\nLinked from [[plans/search#Two-Tier PPR]] for graph propagation.\n",
+            ),
+            (
                 "archive/old.md",
-                "archive/journal/2025.md",
-                "plans-old/c.md",
-                "plans/a.md",
-                "plans/sub/b.md",
-            ]
-        );
+                "# Old Search\n\nArchived pagerank graph notes.\n",
+            ),
+            (
+                "private/diary.md",
+                "# Private Notes\n\nPrivate pagerank graph diary.\n",
+            ),
+            (
+                "personal/goals.md",
+                "# Personal Goals\n\nPersonal pagerank graph study notes.\n",
+            ),
+        ];
 
-        // Opt into private/
-        let with_private = rank_search_results(
-            &sem,
-            &HashMap::new(),
-            &["private/".to_string()],
-            Some("private/"),
-            10,
-        );
-        assert_eq!(
-            with_private
-                .iter()
-                .map(|r| r.path.as_str())
-                .collect::<Vec<_>>(),
-            vec!["private/secret.md"]
-        );
-
-        // path_prefix filters accurately without matching sibling prefix plans-old/
-        let plans_only = rank_search_results(&sem, &HashMap::new(), &[], Some("plans"), 10);
-        assert_eq!(
-            plans_only
-                .iter()
-                .map(|r| r.path.as_str())
-                .collect::<Vec<_>>(),
-            vec!["plans/a.md", "plans/sub/b.md"]
-        );
-
-        // path_prefix does not bypass default exclusions without include_folders
-        let private_blocked = rank_search_results(&sem, &HashMap::new(), &[], Some("private/"), 10);
-        assert!(private_blocked.is_empty());
-
-        // limit clamps cleanly (0 -> 1, 100 -> 50)
-        let clamped_low = rank_search_results(&sem, &HashMap::new(), &[], None, 0);
-        assert_eq!(clamped_low.len(), 1);
-        assert_eq!(clamped_low[0].path, "plans-old/c.md");
-
-        let many: Vec<(String, f32)> = (0..60)
-            .map(|i| (format!("plans/note-{i:02}.md"), 0.8))
-            .collect();
-        let clamped_high = rank_search_results(&many, &HashMap::new(), &[], None, 100);
-        assert_eq!(clamped_high.len(), MAX_SEARCH_LIMIT);
-    }
-
-    /// Query text (and the ref-name fallback) is encoded ephemerally: neither
-    /// path writes a `__query__` entry into the persisted note cache, and
-    /// arbitrary provider dimensions work without hardcoded 384 assumptions.
-    #[tokio::test]
-    async fn test_build_query_embedding_does_not_persist_queries() {
-        use crate::embeddings::provider::StubEmbeddingProvider;
-        use std::sync::Arc;
-
-        let vault = tempfile::tempdir().unwrap();
-        let dim = 24;
-        let manager =
-            EmbeddingManager::with_provider(vault.path(), Arc::new(StubEmbeddingProvider::new(dim)));
-        manager.initialize().await.unwrap();
-
-        let text = build_query_embedding(&manager, &[], &[], &[], "keep tomatoes alive")
-            .await
-            .unwrap();
-        assert_eq!(text.map(|e| e.len()), Some(dim));
-
-        let refs = vec!["Unresolved Note".to_string()];
-        let fallback = build_query_embedding(&manager, &[], &[], &refs, "")
-            .await
-            .unwrap();
-        assert_eq!(fallback.map(|e| e.len()), Some(dim));
-
-        assert_eq!(manager.encoded_text_count(), 2);
-        assert!(
-            !vault
-                .path()
-                .join(".obsidian")
-                .join("memory-embedding-cache-v1.json")
-                .exists()
-        );
-    }
-
-    #[test]
-    fn test_is_path_excluded() {
-        assert!(is_path_excluded("archive/old.md", &[]));
-        assert!(is_path_excluded("Archive/old.md", &[]));
-        assert!(is_path_excluded("archive/journal/2025.md", &[]));
-        assert!(is_path_excluded("private/secret.md", &[]));
-        assert!(is_path_excluded("Private/secret.md", &[]));
-        assert!(is_path_excluded("./private/secret.md", &[]));
-        assert!(is_path_excluded("private\\secret.md", &[]));
-        assert!(!is_path_excluded("personal/notes/2025.md", &[]));
-        assert!(!is_path_excluded("projects/archive.md", &[]));
-        assert!(!is_path_excluded("knowledge/private/x.md", &[]));
-        assert!(!is_path_excluded("archived.md", &[]));
-        assert!(!is_path_excluded("archive-notes/foo.md", &[]));
-        assert!(!is_path_excluded("private-key.md", &[]));
-
-        // Opt-in normalization & empty/root guards
-        assert!(!is_path_excluded(
-            "archive/old.md",
-            &["archive".to_string()]
-        ));
-        assert!(!is_path_excluded(
-            "archive/old.md",
-            &["/archive/".to_string()]
-        ));
-        assert!(!is_path_excluded(
-            "archive/old.md",
-            &["./archive".to_string()]
-        ));
-        assert!(!is_path_excluded(
-            "archive/old.md",
-            &["Archive/".to_string()]
-        ));
-        assert!(!is_path_excluded(
-            "Archive/old.md",
-            &["archive\\".to_string()]
-        ));
-        assert!(is_path_excluded(
-            "private/secret.md",
-            &["archive/".to_string()]
-        ));
-        assert!(is_path_excluded(
-            "private/secret.md",
-            &[
-                "".to_string(),
-                "/".to_string(),
-                ".".to_string(),
-                "./".to_string()
-            ]
-        ));
-    }
-
-    #[test]
-    fn test_matches_path_prefix() {
-        assert!(matches_path_prefix("plans/a.md", None));
-        assert!(matches_path_prefix("plans/a.md", Some("")));
-        assert!(matches_path_prefix("plans/a.md", Some("/")));
-        assert!(matches_path_prefix("plans/a.md", Some(".")));
-        assert!(matches_path_prefix("plans/a.md", Some("./")));
-        assert!(matches_path_prefix("plans/a.md", Some("plans/")));
-        assert!(matches_path_prefix("plans/a.md", Some("plans")));
-        assert!(matches_path_prefix("plans/a.md", Some("/plans/")));
-        assert!(matches_path_prefix("plans/a.md", Some("./plans/")));
-        assert!(matches_path_prefix("plans/a.md", Some("plans\\")));
-        assert!(matches_path_prefix("plans/a.md", Some("plans//")));
-        assert!(matches_path_prefix("plans/a.md", Some("Plans/")));
-        assert!(matches_path_prefix("Plans/a.md", Some("plans/")));
-        assert!(matches_path_prefix("plans/a.md", Some("plans/a.md")));
-        assert!(!matches_path_prefix("plans-old/a.md", Some("plans")));
-        assert!(!matches_path_prefix("plans-old/a.md", Some("plans/")));
-        assert!(!matches_path_prefix("projects/plans/a.md", Some("plans/")));
-    }
-
-    #[tokio::test]
-    async fn test_prepare_filters_excluded_folder_seeds_unless_opted_in() {
-        use crate::embeddings::provider::StubEmbeddingProvider;
-        use std::sync::Arc;
-
-        let vault = tempfile::tempdir().unwrap();
-        let manager =
-            EmbeddingManager::with_provider(vault.path(), Arc::new(StubEmbeddingProvider::new(16)));
-        manager.initialize().await.unwrap();
+        for (rel, body) in &files {
+            fs::write(vault.join(rel), body).await.unwrap();
+        }
 
         let mut graph = GraphIndex::new();
-        graph.update_note(
-            "Index",
-            std::path::PathBuf::from("knowledge/Index.md"),
-            HashSet::new(),
-        );
-        graph.update_note(
-            "Index",
-            std::path::PathBuf::from("private/Index.md"),
-            HashSet::new(),
-        );
+        graph.initialize(&vault).await.unwrap();
+        let snapshot = graph.snapshot();
 
-        let refs = vec!["Index".to_string()];
+        let provider: Arc<dyn EmbeddingProvider> = Arc::new(KeywordMockProvider::new());
+        let embeddings = EmbeddingManager::with_provider(&vault, provider);
+        embeddings.initialize().await.unwrap();
 
-        let default_ctx = prepare(vault.path(), &graph, &manager, &refs, "", &[])
-            .await
-            .unwrap();
-        assert_eq!(default_ctx.seed_paths, vec!["knowledge/Index.md"]);
-
-        let opted_in_ctx = prepare(
-            vault.path(),
-            &graph,
-            &manager,
-            &refs,
-            "",
-            &["private/".to_string()],
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            opted_in_ctx.seed_paths,
-            vec!["knowledge/Index.md", "private/Index.md"]
+        let meta = IndexMeta::v2(
+            vault.to_string_lossy(),
+            "mock-keyword",
+            "mock-keyword-v1",
+            "mock-keyword-fp",
+            4,
+            1,
+            1,
         );
+        let store = Mutex::new(IndexStore::open(&index_dir, &meta).unwrap());
+
+        (dir, snapshot, store, embeddings)
     }
 
-    #[test]
-    fn test_average() {
-        assert!(average(&[]).is_none());
-        assert!(average(&[vec![]]).is_none());
-        assert!(average(&[vec![1.0, 2.0], vec![1.0]]).is_none());
+    #[tokio::test]
+    async fn test_search_tool_emits_dual_payload_v2_and_honors_debug_flag() {
+        let (dir, snapshot, store, embeddings) = setup_fixture().await;
+        let vault = dir.path().join("vault");
+        let cfg = SearchConfig::default();
 
-        for dim in [4, 16, 512] {
-            let mut a = vec![0.0; dim];
-            let mut b = vec![0.0; dim];
-            a[0] = 1.0;
-            b[0] = 3.0;
-            let avg = average(&[a, b]).unwrap();
-            assert_eq!(avg.len(), dim);
-            assert!((avg[0] - 2.0).abs() < 1e-6);
-        }
+        // debug = false: signals omitted in structuredContent
+        let params = crate::SearchParams {
+            query: "pagerank graph".to_string(),
+            limit: Some(5),
+            include_folders: Vec::new(),
+            path_prefix: Some("plans/".to_string()),
+            debug: false,
+        };
+        let res = execute(&vault, Arc::clone(&snapshot), &store, &embeddings, &cfg, &params)
+            .await
+            .unwrap();
+
+        assert_eq!(res.is_error, Some(false));
+        let structured = res.structured_content.as_ref().expect("structuredContent");
+        assert_eq!(structured["schema_version"], 2);
+        assert_eq!(structured["mode"], "hybrid");
+        let results = structured["results"].as_array().unwrap();
+        assert!(!results.is_empty());
+        assert_eq!(results[0]["path"], "plans/search.md");
+        assert!(results[0]["address"].as_str().unwrap().starts_with("notes:plans/search.md"));
+        assert!(results[0].get("signals").is_none(), "signals must be omitted when debug=false");
+
+        // Markdown content must NOT contain legacy "% relevant"
+        let md = res.content[0].as_text().unwrap().text.as_str();
+        assert!(!md.contains("% relevant"));
+        assert!(md.contains("notes:plans/search.md"));
+        assert!(!md.contains("Signals:"));
+
+        // debug = true: signals emitted in both JSON and Markdown
+        let debug_params = crate::SearchParams {
+            debug: true,
+            ..params
+        };
+        let debug_res = execute(&vault, snapshot, &store, &embeddings, &cfg, &debug_params)
+            .await
+            .unwrap();
+        let debug_json = debug_res.structured_content.as_ref().unwrap();
+        assert!(debug_json["results"][0].get("signals").is_some());
+        let debug_md = debug_res.content[0].as_text().unwrap().text.as_str();
+        assert!(debug_md.contains("Signals:"));
+    }
+
+    #[tokio::test]
+    async fn test_recommend_tool_emits_v2_schema_and_respects_exclusions() {
+        let (dir, snapshot, store, embeddings) = setup_fixture().await;
+        let vault = dir.path().join("vault");
+        let cfg = SearchConfig::default();
+
+        let params = crate::RecommendParams {
+            query: "pagerank graph".to_string(),
+            context_text: None,
+            seeds: vec!["plans/neighbor.md".to_string()],
+            exclude: Vec::new(),
+            exclude_sections: vec!["plans/search.md#1.1".to_string()],
+            limit: Some(5),
+            include_folders: Vec::new(),
+            min_score: Some(0.30),
+            debug: true,
+        };
+        let res = recommend(&vault, snapshot, &store, &embeddings, &cfg, &params)
+            .await
+            .unwrap();
+
+        let structured: &Value = res.structured_content.as_ref().expect("structuredContent");
+        assert_eq!(structured["schema_version"], 2);
+        assert_eq!(structured["mode"], "hybrid");
+        let results = structured["results"].as_array().unwrap();
+        // Seed `plans/neighbor.md`, `archive/old.md`, `private/diary.md` must never appear;
+        // `personal/goals.md` is allowed by default.
+        let paths: Vec<&str> = results
+            .iter()
+            .filter_map(|r| r["path"].as_str())
+            .collect();
+        assert!(!paths.contains(&"plans/neighbor.md"));
+        assert!(!paths.contains(&"archive/old.md"));
+        assert!(!paths.contains(&"private/diary.md"));
+        assert!(
+            !results
+                .iter()
+                .any(|r| r["address"] == "notes:plans/search.md#1.1"),
+            "excluded section must be suppressed"
+        );
+        assert!(paths.contains(&"personal/goals.md"));
+    }
+
+    #[tokio::test]
+    async fn test_disabled_embeddings_degrade_gracefully_to_lexical_and_graph() {
+        let (dir, snapshot, store, _enabled) = setup_fixture().await;
+        let vault = dir.path().join("vault");
+        let disabled = EmbeddingManager::disabled(&vault);
+        let cfg = SearchConfig::default();
+
+        let params = crate::SearchParams {
+            query: "sqlite fts5".to_string(),
+            limit: Some(5),
+            include_folders: Vec::new(),
+            path_prefix: None,
+            debug: false,
+        };
+        let res = execute(&vault, snapshot, &store, &disabled, &cfg, &params)
+            .await
+            .unwrap();
+        let structured = res.structured_content.as_ref().unwrap();
+        assert_eq!(structured["schema_version"], 2);
+        assert_eq!(structured["mode"], "degraded_lexical");
+        assert!(structured["degraded_reason"].as_str().is_some());
+        let results = structured["results"].as_array().unwrap();
+        assert!(!results.is_empty());
+        assert_eq!(results[0]["path"], "plans/search.md");
     }
 }

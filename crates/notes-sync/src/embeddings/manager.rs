@@ -34,6 +34,9 @@ use super::provider::{
 pub struct EmbeddingManager {
     /// Active embedding backend (default: non-blocking [`CandleProvider`])
     provider: Arc<dyn EmbeddingProvider>,
+    /// Whether semantic embeddings are enabled (when `false`, retrieval
+    /// degrades cleanly to lexical FTS5 + graph without loading any model).
+    enabled: bool,
     /// Cache of note embeddings: note_path -> (content_hash, embedding)
     cache: RwLock<HashMap<String, CacheEntry>>,
     /// Path to the cache file
@@ -98,6 +101,7 @@ impl EmbeddingManager {
 
         Self {
             provider,
+            enabled: true,
             cache: RwLock::new(HashMap::new()),
             cache_path,
             initialized: RwLock::new(false),
@@ -110,38 +114,35 @@ impl EmbeddingManager {
         }
     }
 
+    /// Create a disabled embedding manager that never loads a model and causes
+    /// retrieval to degrade cleanly to lexical FTS5 + graph mode.
+    pub fn disabled(vault_path: &Path) -> Self {
+        let mut manager = Self::new(vault_path);
+        manager.enabled = false;
+        manager
+    }
+
+    /// Whether semantic embeddings are enabled on this manager.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     /// Access the underlying embedding provider metadata and capabilities.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by downstream slices N2b/N3/N4b/N6a")
-    )]
     pub fn provider(&self) -> &dyn EmbeddingProvider {
         self.provider.as_ref()
     }
 
     /// Embedding vector dimension produced by the active provider.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by downstream slices N2b/N3/N4b/N6a")
-    )]
     pub fn dim(&self) -> usize {
         self.provider.dim()
     }
 
     /// Maximum input token length configured on the active provider.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by downstream slices N2b/N3/N4b/N6a")
-    )]
     pub fn max_tokens(&self) -> usize {
         self.provider.max_tokens()
     }
 
     /// Canonical model identifier of the active provider.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by downstream slices N2b/N3/N4b/N6a")
-    )]
     pub fn model_id(&self) -> &str {
         self.provider.model_id()
     }
@@ -198,6 +199,7 @@ impl EmbeddingManager {
     /// they are ephemeral, not content-addressed by note path, and persisting
     /// them would dirty the snapshot on every search.
     pub async fn encode_query_texts(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        anyhow::ensure!(self.enabled, "embeddings are disabled");
         self.ensure_loaded().await?;
         let expected_dim = self.provider.dim();
         let mut results = Vec::with_capacity(texts.len());
@@ -214,6 +216,37 @@ impl EmbeddingManager {
             results.push(embedding);
         }
         Ok(results)
+    }
+
+    /// Encode section chunk documents directly through the active provider
+    /// without touching the legacy whole-note JSON cache.
+    pub async fn encode_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        anyhow::ensure!(self.enabled, "embeddings are disabled");
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ensure_loaded().await?;
+        let expected_dim = self.provider.dim();
+        let embeddings = self.provider.embed_documents(texts).await?;
+        anyhow::ensure!(
+            embeddings.len() == texts.len(),
+            "embedding provider `{}` returned {} vectors for {} input texts",
+            self.provider.provider_id(),
+            embeddings.len(),
+            texts.len()
+        );
+        for embedding in &embeddings {
+            if embedding.len() != expected_dim {
+                return Err(EmbeddingError::DimensionMismatch {
+                    expected: expected_dim,
+                    actual: embedding.len(),
+                }
+                .into());
+            }
+        }
+        self.encoded_text_count
+            .fetch_add(texts.len() as u64, Ordering::Relaxed);
+        Ok(embeddings)
     }
 
     /// Get embeddings for multiple notes in batch.
@@ -477,13 +510,6 @@ impl EmbeddingManager {
     /// Diagnostic counter: production code never reads it, but it lets tests
     /// and tooling prove compatible restarts re-encode nothing. (The counter
     /// itself is always maintained.)
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "diagnostic counter read by tests and tooling to prove cache reuse"
-        )
-    )]
     pub fn encoded_text_count(&self) -> u64 {
         self.encoded_text_count.load(Ordering::Relaxed)
     }
