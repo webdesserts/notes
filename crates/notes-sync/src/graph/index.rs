@@ -1,8 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use notes_core::wiki_links::extract_linked_notes;
 use tokio::fs;
+
+use super::snapshot::{GraphNoteInput, GraphSnapshot};
+use crate::tools::common::normalize_vault_path;
 
 /// Tracks forward links and backlinks between notes in the vault.
 ///
@@ -13,7 +17,7 @@ use tokio::fs;
 /// Notes are keyed by their relative path (e.g., "knowledge/Index.md") to avoid
 /// collisions between same-named notes in different folders. Wiki-links reference
 /// note names, so we maintain a name → paths lookup for resolution.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct GraphIndex {
     /// Map from relative path to its forward links (note names from wiki-links)
     forward_links: HashMap<String, HashSet<String>>,
@@ -21,6 +25,25 @@ pub struct GraphIndex {
     backlinks: HashMap<String, HashSet<String>>,
     /// Map from note name to all paths with that name (for wiki-link resolution)
     name_to_paths: HashMap<String, HashSet<String>>,
+    /// Per-note section & `#`-safe link inputs for building [`GraphSnapshot`]
+    note_inputs: HashMap<String, GraphNoteInput>,
+    /// Monotonic generation counter bumped on every snapshot rebuild
+    generation: u64,
+    /// Immutable two-tier reverse-CSR snapshot cloned in `O(1)` by read-lock callers
+    snapshot: Arc<GraphSnapshot>,
+}
+
+impl Default for GraphIndex {
+    fn default() -> Self {
+        Self {
+            forward_links: HashMap::new(),
+            backlinks: HashMap::new(),
+            name_to_paths: HashMap::new(),
+            note_inputs: HashMap::new(),
+            generation: 0,
+            snapshot: Arc::new(GraphSnapshot::empty()),
+        }
+    }
 }
 
 impl GraphIndex {
@@ -39,15 +62,19 @@ impl GraphIndex {
         tracing::info!("Found {} markdown files", files.len());
 
         for file_path in files {
-            if let Err(e) = self.index_file(vault_path, &file_path).await {
+            if let Err(e) = self.index_file_deferred(vault_path, &file_path).await {
                 tracing::warn!("Failed to index {}: {}", file_path.display(), e);
             }
         }
 
+        self.rebuild_snapshot();
+
         tracing::info!(
-            "Indexed {} notes with {} total links",
+            "Indexed {} notes with {} total links ({} sections, {} CSR edges)",
             self.len(),
-            self.get_total_links()
+            self.get_total_links(),
+            self.snapshot.section_count(),
+            self.snapshot.edge_count(),
         );
 
         Ok(())
@@ -81,8 +108,9 @@ impl GraphIndex {
         Ok(files)
     }
 
-    /// Index a single file (extract links and update graph).
-    async fn index_file(
+    /// Index a single file without rebuilding the CSR snapshot (used during
+    /// batch [`Self::initialize`]).
+    async fn index_file_deferred(
         &mut self,
         vault_path: &Path,
         file_path: &Path,
@@ -102,14 +130,77 @@ impl GraphIndex {
             .unwrap_or(file_path)
             .to_path_buf();
 
-        // Extract linked notes using notes_core::wiki_links
-        let linked_notes = extract_linked_notes(&content);
-        let links: HashSet<String> = linked_notes.into_iter().collect();
-
-        // Update the graph
-        self.update_note(&note_name, relative_path, links);
+        self.apply_note_content(&note_name, relative_path, &content);
 
         Ok(())
+    }
+
+    /// Return an `O(1)` cloned handle to the current immutable two-tier
+    /// [`GraphSnapshot`]. Callers holding a read lock on `GraphIndex` should
+    /// clone this `Arc` and drop the lock immediately before running PPR.
+    #[allow(dead_code)]
+    pub fn snapshot(&self) -> Arc<GraphSnapshot> {
+        Arc::clone(&self.snapshot)
+    }
+
+    /// Rebuild the immutable [`GraphSnapshot`] from the current note inputs.
+    pub fn rebuild_snapshot(&mut self) {
+        self.generation = self.generation.saturating_add(1);
+        let inputs: Vec<GraphNoteInput> = self.note_inputs.values().cloned().collect();
+        self.snapshot = Arc::new(GraphSnapshot::from_notes(self.generation, &inputs));
+    }
+
+    /// Add or update a note from full Markdown `content`, populating both the
+    /// legacy note-level maps and the two-tier section CSR [`GraphSnapshot`].
+    #[allow(dead_code)]
+    pub fn update_note_content(&mut self, note_name: &str, path: PathBuf, content: &str) {
+        self.apply_note_content(note_name, path, content);
+        self.rebuild_snapshot();
+    }
+
+    fn apply_note_content(&mut self, note_name: &str, path: PathBuf, content: &str) {
+        let path_key = normalize_vault_path(&path.to_string_lossy());
+        let linked_notes = extract_linked_notes(content);
+        let links: HashSet<String> = linked_notes.into_iter().collect();
+
+        self.apply_legacy_note_links(note_name, &path_key, links);
+        self.note_inputs.insert(
+            path_key.clone(),
+            GraphNoteInput::from_markdown(path_key, content),
+        );
+    }
+
+    fn apply_legacy_note_links(
+        &mut self,
+        note_name: &str,
+        path_key: &str,
+        links: HashSet<String>,
+    ) {
+        // Remove old backlinks for this path
+        if let Some(old_links) = self.forward_links.get(path_key) {
+            for target in old_links.iter() {
+                if let Some(backlink_set) = self.backlinks.get_mut(target) {
+                    backlink_set.remove(path_key);
+                }
+            }
+        }
+
+        // Add new backlinks (target note name -> this path)
+        for target in &links {
+            self.backlinks
+                .entry(target.clone())
+                .or_default()
+                .insert(path_key.to_string());
+        }
+
+        // Update forward links
+        self.forward_links.insert(path_key.to_string(), links);
+
+        // Update name to paths mapping
+        self.name_to_paths
+            .entry(note_name.to_string())
+            .or_default()
+            .insert(path_key.to_string());
     }
 
     /// Get total number of links in the graph.
@@ -123,32 +214,12 @@ impl GraphIndex {
     /// The path should be relative to the vault root (e.g., "knowledge/Note.md").
     pub fn update_note(&mut self, note_name: &str, path: PathBuf, links: HashSet<String>) {
         let path_key = path.to_string_lossy().to_string();
+        let normalized_key = normalize_vault_path(&path_key);
+        let fallback_input = GraphNoteInput::from_legacy_links(normalized_key.clone(), &links);
 
-        // Remove old backlinks for this path
-        if let Some(old_links) = self.forward_links.get(&path_key) {
-            for target in old_links.iter() {
-                if let Some(backlink_set) = self.backlinks.get_mut(target) {
-                    backlink_set.remove(&path_key);
-                }
-            }
-        }
-
-        // Add new backlinks (target note name -> this path)
-        for target in &links {
-            self.backlinks
-                .entry(target.clone())
-                .or_default()
-                .insert(path_key.clone());
-        }
-
-        // Update forward links
-        self.forward_links.insert(path_key.clone(), links);
-
-        // Update name to paths mapping
-        self.name_to_paths
-            .entry(note_name.to_string())
-            .or_default()
-            .insert(path_key);
+        self.apply_legacy_note_links(note_name, &path_key, links);
+        self.note_inputs.insert(normalized_key, fallback_input);
+        self.rebuild_snapshot();
     }
 
     /// Remove a note from the index entirely.
@@ -156,6 +227,7 @@ impl GraphIndex {
     /// The path should be the relative path used when the note was added.
     pub fn remove_note(&mut self, note_name: &str, path: &Path) {
         let path_key = path.to_string_lossy().to_string();
+        let normalized_key = normalize_vault_path(&path_key);
 
         // Remove forward links and their backlink entries
         if let Some(links) = self.forward_links.remove(&path_key) {
@@ -178,6 +250,9 @@ impl GraphIndex {
                 self.name_to_paths.remove(note_name);
             }
         }
+
+        self.note_inputs.remove(&normalized_key);
+        self.rebuild_snapshot();
     }
 
     /// Get forward links for a note by path (notes this note links TO).
@@ -457,5 +532,35 @@ mod tests {
         // get_path returns one (for backward compat)
         let path = index.get_path("Index").unwrap();
         assert!(path.to_string_lossy().ends_with("Index.md"));
+    }
+
+    #[test]
+    fn test_snapshot_updates_generation_and_preserves_immutability() {
+        let mut index = GraphIndex::new();
+        let snap0 = index.snapshot();
+        assert_eq!(snap0.generation(), 0);
+        assert_eq!(snap0.note_count(), 0);
+
+        index.update_note_content(
+            "A",
+            PathBuf::from("projects/A.md"),
+            "# Intro\nSee [[B#Details]].\n",
+        );
+        index.update_note_content(
+            "B",
+            PathBuf::from("projects/B.md"),
+            "# Top\nText.\n\n## Details\nMore.\n",
+        );
+
+        let snap1 = index.snapshot();
+        assert!(snap1.generation() > snap0.generation());
+        assert_eq!(snap0.note_count(), 0); // old Arc<GraphSnapshot> remains immutable
+        assert_eq!(snap1.note_count(), 2);
+        assert_eq!(snap1.section_count(), 3);
+
+        index.remove_note("B", Path::new("projects/B.md"));
+        let snap2 = index.snapshot();
+        assert!(snap2.generation() > snap1.generation());
+        assert_eq!(snap2.note_count(), 1);
     }
 }
