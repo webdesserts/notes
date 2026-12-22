@@ -1,0 +1,690 @@
+//! Pluggable embedding provider abstraction and local Candle implementation.
+//!
+//! Defines the async [`EmbeddingProvider`] trait and typed [`EmbeddingError`]
+//! so `EmbeddingManager` and downstream search/indexing layers are decoupled
+//! from any specific inference backend or fixed vector dimension. Future
+//! backends — such as `LocalOnnxProvider` (`N6a`, `bge-small-en-v1.5-ONNX`) or
+//! optional loopback OpenAI-compatible HTTP providers — implement this trait
+//! directly.
+
+use async_trait::async_trait;
+use semantic_embeddings::SemanticEmbeddings;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::RwLock;
+
+#[cfg(not(feature = "embedded-model"))]
+use super::download::download_model;
+
+/// Provider identifier for the built-in pure-Rust Candle backend.
+pub const CANDLE_PROVIDER_ID: &str = "candle";
+
+/// Hugging Face model ID for the built-in Candle BERT encoder.
+pub const CANDLE_MINILM_MODEL_ID: &str = "sentence-transformers/all-MiniLM-L6-v2";
+
+/// Embedding dimension of `all-MiniLM-L6-v2`.
+pub const CANDLE_MINILM_DIM: usize = semantic_embeddings::EMBEDDING_DIM;
+
+/// Explicit token-length ceiling for `all-MiniLM-L6-v2`.
+///
+/// The upstream `tokenizer.json` ships with `"truncation": { "max_length": 128 }`
+/// even though `all-MiniLM-L6-v2` was trained up to 256 tokens (`config.json`
+/// supports 512). We override truncation to 256 tokens on load so long notes
+/// and chunks are not silently clipped at 128 tokens.
+pub const CANDLE_MINILM_MAX_TOKENS: usize = 256;
+
+/// Typed error contract for [`EmbeddingProvider`] implementations.
+#[derive(Debug, thiserror::Error)]
+pub enum EmbeddingError {
+    /// Provider was invoked before initialization completed.
+    #[expect(
+        dead_code,
+        reason = "typed error variant for future LocalOnnxProvider and HTTP providers"
+    )]
+    #[error("embedding provider is not initialized: {0}")]
+    NotInitialized(String),
+
+    /// Failed to download, read, parse, or load model assets.
+    #[error("failed to load embedding model: {0}")]
+    ModelLoad(String),
+
+    /// Model tokenization or inference failed.
+    #[error("embedding inference failed: {0}")]
+    Inference(String),
+
+    /// Provider returned a vector whose length did not match [`EmbeddingProvider::dim`].
+    #[error("embedding dimension mismatch: expected {expected}, got {actual}")]
+    DimensionMismatch { expected: usize, actual: usize },
+
+    /// Blocking inference task panicked or was cancelled.
+    #[error("embedding blocking task failed: {0}")]
+    TaskJoin(#[from] tokio::task::JoinError),
+
+    /// Endpoint URL could not be parsed or uses an unsupported scheme.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "constructed by validate_loopback_endpoint for future HTTP providers"
+        )
+    )]
+    #[error("invalid embedding endpoint URL `{url}`: {reason}")]
+    InvalidEndpoint { url: String, reason: String },
+
+    /// Endpoint URL targets a non-loopback host when loopback-only mode is enforced.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "constructed by validate_loopback_endpoint for future HTTP providers"
+        )
+    )]
+    #[error("non-loopback embedding endpoint rejected: `{url}` ({reason})")]
+    NonLoopbackEndpoint { url: String, reason: String },
+
+    /// HTTP transport or remote API error for HTTP-backed providers.
+    #[expect(
+        dead_code,
+        reason = "typed error variant for future optional HTTP providers"
+    )]
+    #[error("HTTP embedding request failed: {0}")]
+    Http(String),
+}
+
+/// Validate that an HTTP(S) embedding endpoint targets strictly a loopback host
+/// (`127.0.0.0/8`, `::1`, or `localhost`).
+///
+/// Rejects non-HTTP(S) schemes, missing hosts, wildcard binds (`0.0.0.0`, `::`),
+/// cloud metadata IPs (`169.254.169.254`), private LAN addresses, and remote
+/// domains to prevent SSRF and unintended vault text egress.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "loopback guard for optional HTTP embedding providers"
+    )
+)]
+pub fn validate_loopback_endpoint(endpoint: &str) -> Result<reqwest::Url, EmbeddingError> {
+    let url = reqwest::Url::parse(endpoint).map_err(|err| EmbeddingError::InvalidEndpoint {
+        url: endpoint.to_string(),
+        reason: err.to_string(),
+    })?;
+
+    match url.scheme() {
+        "http" | "https" => {}
+        scheme => {
+            return Err(EmbeddingError::InvalidEndpoint {
+                url: endpoint.to_string(),
+                reason: format!("unsupported scheme `{scheme}`; expected `http` or `https`"),
+            });
+        }
+    }
+
+    let host = url
+        .host_str()
+        .ok_or_else(|| EmbeddingError::InvalidEndpoint {
+            url: endpoint.to_string(),
+            reason: "URL has no host".to_string(),
+        })?;
+
+    if is_loopback_host(host) {
+        return Ok(url);
+    }
+
+    Err(EmbeddingError::NonLoopbackEndpoint {
+        url: endpoint.to_string(),
+        reason: format!("host `{host}` is not loopback (`127.0.0.1`, `::1`, or `localhost`)"),
+    })
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "helper for validate_loopback_endpoint"
+    )
+)]
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+
+    if let Some(ipv6_str) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return ipv6_str
+            .parse::<Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    }
+
+    host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Asynchronous text-embedding provider interface.
+///
+/// Implementations must be `Send + Sync` and must not block the Tokio async
+/// executor (CPU/GPU inference should run via `tokio::task::spawn_blocking` or
+/// async I/O).
+#[async_trait]
+pub trait EmbeddingProvider: Send + Sync {
+    /// Short backend identifier (e.g. `"candle"`, `"onnx"`, `"openai-http"`).
+    fn provider_id(&self) -> &str;
+
+    /// Canonical model identifier (e.g. `"sentence-transformers/all-MiniLM-L6-v2"`).
+    fn model_id(&self) -> &str;
+
+    /// Output vector dimension produced by this provider.
+    fn dim(&self) -> usize;
+
+    /// Maximum input sequence length in tokens supported/configured for this model.
+    fn max_tokens(&self) -> usize;
+
+    /// Stable identity fingerprint for cache/index invalidation, if available.
+    ///
+    /// Local weight-based providers may return `None` before [`Self::initialize`]
+    /// has loaded the model assets.
+    fn model_fingerprint(&self) -> Option<String>;
+
+    /// Perform any one-time async initialization (model download, weight load,
+    /// session creation). Implementations must be idempotent.
+    async fn initialize(&self) -> Result<(), EmbeddingError> {
+        Ok(())
+    }
+
+    /// Encode a single search query into a normalized embedding vector of length [`Self::dim`].
+    ///
+    /// Asymmetric models apply query instruction prefixes here.
+    async fn embed_query(&self, text: &str) -> Result<Vec<f32>, EmbeddingError>;
+
+    /// Encode a batch of document texts into normalized embedding vectors, each
+    /// of length [`Self::dim`], preserving input order.
+    async fn embed_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError>;
+}
+
+/// Override the truncation `max_length` in a Hugging Face `tokenizer.json`
+/// payload (and strip fixed `padding` if present).
+///
+/// Used by [`CandleProvider`] to lift `all-MiniLM-L6-v2` from its shipped
+/// 128-token truncation cliff to 256 tokens without mutating on-disk files.
+pub fn override_tokenizer_max_length(
+    tokenizer_json: &str,
+    max_tokens: usize,
+) -> Result<String, EmbeddingError> {
+    if max_tokens == 0 {
+        return Err(EmbeddingError::ModelLoad(
+            "max_tokens must be greater than zero".to_string(),
+        ));
+    }
+
+    let mut data: serde_json::Value = serde_json::from_str(tokenizer_json).map_err(|err| {
+        EmbeddingError::ModelLoad(format!("failed to parse tokenizer.json: {err}"))
+    })?;
+
+    let root = data.as_object_mut().ok_or_else(|| {
+        EmbeddingError::ModelLoad("tokenizer.json root must be a JSON object".to_string())
+    })?;
+
+    // Remove fixed padding (e.g. Fixed: 128) so variable-length sequences match
+    // sentence-transformers behavior.
+    root.remove("padding");
+
+    match root.get_mut("truncation").and_then(|v| v.as_object_mut()) {
+        Some(truncation) => {
+            truncation.insert(
+                "max_length".to_string(),
+                serde_json::Value::from(max_tokens),
+            );
+        }
+        None => {
+            root.insert(
+                "truncation".to_string(),
+                serde_json::json!({
+                    "direction": "Right",
+                    "max_length": max_tokens,
+                    "strategy": "LongestFirst",
+                    "stride": 0
+                }),
+            );
+        }
+    }
+
+    serde_json::to_string(&data).map_err(|err| {
+        EmbeddingError::ModelLoad(format!("failed to serialize patched tokenizer.json: {err}"))
+    })
+}
+
+/// Pure-Rust Candle `all-MiniLM-L6-v2` embedding provider.
+///
+/// Runs all model loading, tokenization, and CPU inference on
+/// `tokio::task::spawn_blocking` so the Tokio async runtime is never blocked,
+/// and applies the explicit 256-token truncation override on disk-loaded
+/// tokenizers.
+pub struct CandleProvider {
+    embeddings: Arc<SemanticEmbeddings>,
+    loaded: RwLock<bool>,
+    /// Directory containing `config.json`, `tokenizer.json`, and `model.safetensors`.
+    #[cfg_attr(
+        feature = "embedded-model",
+        expect(
+            dead_code,
+            reason = "embedded-model loads weights from binary rather than model_dir"
+        )
+    )]
+    model_dir: PathBuf,
+    max_tokens: usize,
+}
+
+impl CandleProvider {
+    /// Create a new `CandleProvider` using the default 256-token truncation
+    /// ceiling for `all-MiniLM-L6-v2`.
+    pub fn new(model_dir: PathBuf) -> Self {
+        Self::with_max_tokens(model_dir, CANDLE_MINILM_MAX_TOKENS)
+    }
+
+    /// Create a new `CandleProvider` with an explicit token truncation ceiling.
+    pub fn with_max_tokens(model_dir: PathBuf, max_tokens: usize) -> Self {
+        Self {
+            embeddings: Arc::new(SemanticEmbeddings::new()),
+            loaded: RwLock::new(false),
+            model_dir,
+            max_tokens,
+        }
+    }
+
+    async fn ensure_loaded(&self) -> Result<(), EmbeddingError> {
+        if !*self.loaded.read().await {
+            self.initialize().await?;
+        }
+        Ok(())
+    }
+
+    fn validate_dim(&self, vec: &[f32]) -> Result<(), EmbeddingError> {
+        let expected = self.dim();
+        if vec.len() != expected {
+            return Err(EmbeddingError::DimensionMismatch {
+                expected,
+                actual: vec.len(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(feature = "embedded-model"))]
+fn load_candle_from_dir(
+    embeddings: &SemanticEmbeddings,
+    model_dir: &std::path::Path,
+    max_tokens: usize,
+) -> Result<(), EmbeddingError> {
+    let config_path = model_dir.join("config.json");
+    let tokenizer_path = model_dir.join("tokenizer.json");
+    let weights_path = model_dir.join("model.safetensors");
+
+    let config_json = std::fs::read_to_string(&config_path).map_err(|err| {
+        EmbeddingError::ModelLoad(format!("failed to read {}: {err}", config_path.display()))
+    })?;
+    let raw_tokenizer_json = std::fs::read_to_string(&tokenizer_path).map_err(|err| {
+        EmbeddingError::ModelLoad(format!("failed to read {}: {err}", tokenizer_path.display()))
+    })?;
+    let tokenizer_json = override_tokenizer_max_length(&raw_tokenizer_json, max_tokens)?;
+    let model_weights = std::fs::read(&weights_path).map_err(|err| {
+        EmbeddingError::ModelLoad(format!("failed to read {}: {err}", weights_path.display()))
+    })?;
+
+    embeddings
+        .load_model(&config_json, &tokenizer_json, &model_weights)
+        .map_err(|err| EmbeddingError::ModelLoad(err.to_string()))
+}
+
+#[async_trait]
+impl EmbeddingProvider for CandleProvider {
+    fn provider_id(&self) -> &str {
+        CANDLE_PROVIDER_ID
+    }
+
+    fn model_id(&self) -> &str {
+        CANDLE_MINILM_MODEL_ID
+    }
+
+    fn dim(&self) -> usize {
+        CANDLE_MINILM_DIM
+    }
+
+    fn max_tokens(&self) -> usize {
+        self.max_tokens
+    }
+
+    fn model_fingerprint(&self) -> Option<String> {
+        self.embeddings.model_fingerprint()
+    }
+
+    async fn initialize(&self) -> Result<(), EmbeddingError> {
+        let mut loaded = self.loaded.write().await;
+        if *loaded {
+            return Ok(());
+        }
+
+        #[cfg(feature = "embedded-model")]
+        {
+            let embeddings = Arc::clone(&self.embeddings);
+            tokio::task::spawn_blocking(move || {
+                embeddings
+                    .load_embedded_model()
+                    .map_err(|err| EmbeddingError::ModelLoad(err.to_string()))
+            })
+            .await??;
+            tracing::info!(
+                provider = CANDLE_PROVIDER_ID,
+                model_id = CANDLE_MINILM_MODEL_ID,
+                max_tokens = self.max_tokens,
+                "Loaded embedded Candle model"
+            );
+        }
+
+        #[cfg(not(feature = "embedded-model"))]
+        {
+            download_model(&self.model_dir)
+                .await
+                .map_err(|err| EmbeddingError::ModelLoad(err.to_string()))?;
+
+            let embeddings = Arc::clone(&self.embeddings);
+            let model_dir = self.model_dir.clone();
+            let max_tokens = self.max_tokens;
+            tokio::task::spawn_blocking(move || {
+                load_candle_from_dir(&embeddings, &model_dir, max_tokens)
+            })
+            .await??;
+
+            tracing::info!(
+                provider = CANDLE_PROVIDER_ID,
+                model_id = CANDLE_MINILM_MODEL_ID,
+                max_tokens = self.max_tokens,
+                "Loaded Candle model from disk"
+            );
+        }
+
+        *loaded = true;
+        Ok(())
+    }
+
+    async fn embed_query(&self, text: &str) -> Result<Vec<f32>, EmbeddingError> {
+        self.ensure_loaded().await?;
+        let embeddings = Arc::clone(&self.embeddings);
+        let owned = text.to_string();
+
+        let vector = tokio::task::spawn_blocking(move || {
+            embeddings
+                .encode(&owned)
+                .map_err(|err| EmbeddingError::Inference(err.to_string()))
+        })
+        .await??;
+
+        self.validate_dim(&vector)?;
+        Ok(vector)
+    }
+
+    async fn embed_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        self.ensure_loaded().await?;
+        let embeddings = Arc::clone(&self.embeddings);
+        let owned: Vec<String> = texts.iter().map(|t| (*t).to_string()).collect();
+
+        let vectors = tokio::task::spawn_blocking(move || {
+            embeddings
+                .encode_batch(&owned)
+                .map_err(|err| EmbeddingError::Inference(err.to_string()))
+        })
+        .await??;
+
+        for vector in &vectors {
+            self.validate_dim(vector)?;
+        }
+
+        Ok(vectors)
+    }
+}
+
+/// Deterministic, offline, configurable-dimension [`EmbeddingProvider`] for
+/// unit tests across `embeddings` and `tools::search`.
+#[cfg(test)]
+pub(crate) struct StubEmbeddingProvider {
+    model_id: String,
+    fingerprint: String,
+    dim: usize,
+    max_tokens: usize,
+}
+
+#[cfg(test)]
+impl StubEmbeddingProvider {
+    pub(crate) fn new(dim: usize) -> Self {
+        Self {
+            model_id: format!("stub-model-{dim}d"),
+            fingerprint: format!("stub-fp-{dim}d"),
+            dim,
+            max_tokens: 512,
+        }
+    }
+
+    pub(crate) fn with_fingerprint(mut self, fingerprint: impl Into<String>) -> Self {
+        self.fingerprint = fingerprint.into();
+        self
+    }
+
+    fn encode_deterministic(&self, text: &str) -> Vec<f32> {
+        use sha2::{Digest, Sha256};
+
+        let digest = Sha256::digest(text.as_bytes());
+        let mut vec = Vec::with_capacity(self.dim);
+        for i in 0..self.dim {
+            let byte = digest[i % digest.len()];
+            // Map byte into [-1.0, 1.0], avoiding an all-zero vector.
+            let val = ((byte as f32) / 127.5) - 1.0 + 0.01;
+            vec.push(val);
+        }
+        let norm = vec.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if norm > 0.0 {
+            for x in &mut vec {
+                *x /= norm;
+            }
+        }
+        vec
+    }
+}
+
+#[cfg(test)]
+#[async_trait]
+impl EmbeddingProvider for StubEmbeddingProvider {
+    fn provider_id(&self) -> &str {
+        "stub"
+    }
+
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn max_tokens(&self) -> usize {
+        self.max_tokens
+    }
+
+    fn model_fingerprint(&self) -> Option<String> {
+        Some(self.fingerprint.clone())
+    }
+
+    async fn embed_query(&self, text: &str) -> Result<Vec<f32>, EmbeddingError> {
+        Ok(self.encode_deterministic(text))
+    }
+
+    async fn embed_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        Ok(texts
+            .iter()
+            .map(|text| self.encode_deterministic(text))
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_loopback_endpoint_accepts_loopback_hosts() {
+        let allowed = [
+            "http://127.0.0.1:8081/v1/embeddings",
+            "https://127.0.0.1/v1/embeddings",
+            "http://127.0.0.2:8081/v1/embeddings",
+            "http://[::1]:8081/v1/embeddings",
+            "https://[::1]/v1/embeddings",
+            "http://localhost:8081/v1/embeddings",
+            "http://LOCALHOST:8081/v1/embeddings",
+            "https://localhost/v1/embeddings",
+        ];
+
+        for endpoint in allowed {
+            assert!(
+                validate_loopback_endpoint(endpoint).is_ok(),
+                "expected loopback endpoint to be accepted: {endpoint}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_loopback_endpoint_rejects_non_loopback_hosts() {
+        let rejected = [
+            "http://0.0.0.0:8081/v1/embeddings",
+            "http://[::]:8081/v1/embeddings",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1:8081/v1/embeddings",
+            "http://192.168.1.50:8081/v1/embeddings",
+            "https://api.openai.com/v1/embeddings",
+            "https://umbra.computer/v1/embeddings",
+            "http://localhost.evil.com/v1/embeddings",
+            "http://127.0.0.1.nip.io/v1/embeddings",
+            "http://localhost@evil.com/v1/embeddings",
+            "http://[::ffff:127.0.0.1]:8081/v1/embeddings",
+        ];
+
+        for endpoint in rejected {
+            let err = validate_loopback_endpoint(endpoint)
+                .expect_err(&format!("expected non-loopback endpoint to fail: {endpoint}"));
+            assert!(
+                matches!(err, EmbeddingError::NonLoopbackEndpoint { .. }),
+                "expected NonLoopbackEndpoint for {endpoint}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_loopback_endpoint_rejects_invalid_urls_and_schemes() {
+        let invalid = [
+            "not a url",
+            "ftp://127.0.0.1:8081/v1/embeddings",
+            "file:///etc/passwd",
+            "ws://127.0.0.1:8081/v1/embeddings",
+        ];
+
+        for endpoint in invalid {
+            let err = validate_loopback_endpoint(endpoint)
+                .expect_err(&format!("expected invalid endpoint to fail: {endpoint}"));
+            assert!(
+                matches!(err, EmbeddingError::InvalidEndpoint { .. }),
+                "expected InvalidEndpoint for {endpoint}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_override_tokenizer_max_length_updates_128_to_256_and_strips_padding() {
+        let raw = r#"{
+            "version": "1.0",
+            "truncation": {
+                "direction": "Right",
+                "max_length": 128,
+                "strategy": "LongestFirst",
+                "stride": 0
+            },
+            "padding": {
+                "strategy": { "Fixed": 128 }
+            },
+            "model": { "type": "WordPiece" }
+        }"#;
+
+        let patched = override_tokenizer_max_length(raw, CANDLE_MINILM_MAX_TOKENS).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&patched).unwrap();
+
+        assert_eq!(parsed["truncation"]["max_length"], 256);
+        assert_eq!(parsed["truncation"]["direction"], "Right");
+        assert_eq!(parsed["truncation"]["strategy"], "LongestFirst");
+        assert_eq!(parsed["truncation"]["stride"], 0);
+        assert!(parsed.get("padding").is_none());
+        assert_eq!(parsed["model"]["type"], "WordPiece");
+    }
+
+    #[test]
+    fn test_override_tokenizer_max_length_inserts_truncation_when_absent_or_null() {
+        for raw in [
+            r#"{"version":"1.0","model":{}}"#,
+            r#"{"version":"1.0","truncation":null,"model":{}}"#,
+        ] {
+            let patched = override_tokenizer_max_length(raw, 256).unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&patched).unwrap();
+            assert_eq!(parsed["truncation"]["max_length"], 256);
+            assert_eq!(parsed["truncation"]["direction"], "Right");
+            assert_eq!(parsed["truncation"]["strategy"], "LongestFirst");
+            assert_eq!(parsed["truncation"]["stride"], 0);
+        }
+    }
+
+    #[test]
+    fn test_override_tokenizer_max_length_rejects_invalid_inputs() {
+        assert!(matches!(
+            override_tokenizer_max_length("{not json", 256),
+            Err(EmbeddingError::ModelLoad(_))
+        ));
+        assert!(matches!(
+            override_tokenizer_max_length("[]", 256),
+            Err(EmbeddingError::ModelLoad(_))
+        ));
+        assert!(matches!(
+            override_tokenizer_max_length("{}", 0),
+            Err(EmbeddingError::ModelLoad(_))
+        ));
+    }
+
+    #[test]
+    fn test_candle_provider_metadata_defaults() {
+        let provider = CandleProvider::new(PathBuf::from("/tmp/nonexistent-model"));
+        assert_eq!(provider.provider_id(), "candle");
+        assert_eq!(provider.model_id(), "sentence-transformers/all-MiniLM-L6-v2");
+        assert_eq!(provider.dim(), 384);
+        assert_eq!(provider.max_tokens(), 256);
+        assert!(provider.model_fingerprint().is_none());
+
+        let custom = CandleProvider::with_max_tokens(PathBuf::from("/tmp/nonexistent-model"), 512);
+        assert_eq!(custom.max_tokens(), 512);
+    }
+
+    #[tokio::test]
+    async fn test_stub_provider_supports_arbitrary_dimensions() {
+        for dim in [4, 16, 256, 768] {
+            let provider = StubEmbeddingProvider::new(dim);
+            assert_eq!(provider.dim(), dim);
+
+            let q = provider.embed_query("rust async").await.unwrap();
+            assert_eq!(q.len(), dim);
+            let norm = q.iter().map(|x| x * x).sum::<f32>().sqrt();
+            assert!((norm - 1.0).abs() < 1e-5);
+
+            let docs = provider.embed_documents(&["doc a", "doc b"]).await.unwrap();
+            assert_eq!(docs.len(), 2);
+            assert_eq!(docs[0].len(), dim);
+            assert_eq!(docs[1].len(), dim);
+            assert_ne!(docs[0], docs[1]);
+        }
+    }
+}

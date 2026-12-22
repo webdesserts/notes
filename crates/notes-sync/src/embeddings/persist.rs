@@ -16,8 +16,6 @@ use anyhow::Result;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use semantic_embeddings::EMBEDDING_DIM;
-
 /// On-disk envelope format version. Bump on breaking envelope changes.
 pub const CACHE_FORMAT_VERSION: u32 = 1;
 /// Version of the embedding + preprocessing pipeline that produced vectors.
@@ -66,25 +64,31 @@ pub struct ValidatedCache {
 /// Build an envelope from a path-keyed snapshot.
 pub fn build_envelope(
     model_fingerprint: &str,
+    dimension: usize,
     entries: HashMap<String, CacheEntry>,
 ) -> CacheEnvelope {
     CacheEnvelope {
         format_version: CACHE_FORMAT_VERSION,
         embedding_version: EMBEDDING_PIPELINE_VERSION,
         model_fingerprint: model_fingerprint.to_string(),
-        dimension: EMBEDDING_DIM,
+        dimension,
         entries,
     }
 }
 
-/// Whether the envelope was produced by the current format, pipeline and
-/// model identity. A mismatch means the whole snapshot is incompatible and
-/// every entry must be recomputed.
-fn envelope_identity_matches(envelope: &CacheEnvelope, expected_fingerprint: &str) -> bool {
-    envelope.format_version == CACHE_FORMAT_VERSION
+/// Whether the envelope was produced by the current format, pipeline, model
+/// identity, and vector dimension. A mismatch means the whole snapshot is
+/// incompatible and every entry must be recomputed.
+fn envelope_identity_matches(
+    envelope: &CacheEnvelope,
+    expected_fingerprint: &str,
+    expected_dimension: usize,
+) -> bool {
+    expected_dimension > 0
+        && envelope.format_version == CACHE_FORMAT_VERSION
         && envelope.embedding_version == EMBEDDING_PIPELINE_VERSION
         && envelope.model_fingerprint == expected_fingerprint
-        && envelope.dimension == EMBEDDING_DIM
+        && envelope.dimension == expected_dimension
 }
 
 /// Whether cosine similarity's actual arithmetic can use this vector. It
@@ -105,15 +109,19 @@ fn usable_norm(embedding: &[f32]) -> bool {
 /// recomputed — never silently trusted. Any note path is legal (including
 /// names beginning with `__`): the retired synthetic `__query__` cache seam no
 /// longer exists, so a leading `__` proves nothing about a record's origin.
-pub fn validate_envelope(envelope: CacheEnvelope, expected_fingerprint: &str) -> ValidatedCache {
+pub fn validate_envelope(
+    envelope: CacheEnvelope,
+    expected_fingerprint: &str,
+    expected_dimension: usize,
+) -> ValidatedCache {
     let mut validated = ValidatedCache::default();
 
-    if !envelope_identity_matches(&envelope, expected_fingerprint) {
+    if !envelope_identity_matches(&envelope, expected_fingerprint, expected_dimension) {
         return validated;
     }
 
     for (path, entry) in envelope.entries {
-        if entry.embedding.len() != envelope.dimension
+        if entry.embedding.len() != expected_dimension
             || entry.embedding.iter().any(|v| !v.is_finite())
             || !usable_norm(&entry.embedding)
         {
@@ -138,14 +146,15 @@ pub fn validate_envelope(envelope: CacheEnvelope, expected_fingerprint: &str) ->
 pub async fn decode_cache(
     json: String,
     expected_fingerprint: &str,
+    expected_dimension: usize,
 ) -> Result<Option<ValidatedCache>> {
     let expected_fingerprint = expected_fingerprint.to_string();
     tokio::task::spawn_blocking(move || {
         let envelope: CacheEnvelope = serde_json::from_str(&json)?;
-        if !envelope_identity_matches(&envelope, &expected_fingerprint) {
+        if !envelope_identity_matches(&envelope, &expected_fingerprint, expected_dimension) {
             return Ok(None);
         }
-        let validated = validate_envelope(envelope, &expected_fingerprint);
+        let validated = validate_envelope(envelope, &expected_fingerprint, expected_dimension);
         Ok(Some(validated))
     })
     .await
@@ -208,6 +217,7 @@ mod tests {
     use super::*;
 
     const FP: &str = "fp-test-1234";
+    const TEST_DIM: usize = 16;
 
     fn entry(values: &[f32]) -> CacheEntry {
         CacheEntry {
@@ -216,15 +226,15 @@ mod tests {
         }
     }
 
-    /// Well-formed record at the real embedding dimension.
+    /// Well-formed record at the test embedding dimension.
     fn dim_entry(seed: f32) -> CacheEntry {
-        entry(&vec![seed; EMBEDDING_DIM])
+        entry(&[seed; TEST_DIM])
     }
 
     fn valid_envelope() -> CacheEnvelope {
         let mut entries = HashMap::new();
         entries.insert("notes/a.md".to_string(), dim_entry(0.1));
-        build_envelope(FP, entries)
+        build_envelope(FP, TEST_DIM, entries)
     }
 
     #[test]
@@ -232,18 +242,18 @@ mod tests {
         let envelope = valid_envelope();
         let json = serde_json::to_string(&envelope).unwrap();
         let decoded: CacheEnvelope = serde_json::from_str(&json).unwrap();
-        let validated = validate_envelope(decoded, FP);
+        let validated = validate_envelope(decoded, FP, TEST_DIM);
         assert_eq!(validated.entries.len(), 1);
         assert_eq!(validated.dropped_entries, 0);
         assert_eq!(
             validated.entries["notes/a.md"].embedding,
-            vec![0.1; EMBEDDING_DIM]
+            vec![0.1; TEST_DIM]
         );
     }
 
     #[tokio::test]
     async fn test_decode_rejects_malformed_json() {
-        let result = decode_cache("not json at all".to_string(), FP).await;
+        let result = decode_cache("not json at all".to_string(), FP, TEST_DIM).await;
         assert!(result.is_err(), "malformed JSON must be an error (rebuild)");
     }
 
@@ -251,7 +261,7 @@ mod tests {
     fn test_validate_rejects_wrong_fingerprint() {
         let mut envelope = valid_envelope();
         envelope.model_fingerprint = "different-model".to_string();
-        let validated = validate_envelope(envelope, FP);
+        let validated = validate_envelope(envelope, FP, TEST_DIM);
         assert!(validated.entries.is_empty());
         assert_eq!(validated.dropped_entries, 0);
     }
@@ -260,7 +270,7 @@ mod tests {
     fn test_validate_rejects_wrong_format_version() {
         let mut envelope = valid_envelope();
         envelope.format_version = CACHE_FORMAT_VERSION + 1;
-        let validated = validate_envelope(envelope, FP);
+        let validated = validate_envelope(envelope, FP, TEST_DIM);
         assert!(validated.entries.is_empty());
     }
 
@@ -268,7 +278,7 @@ mod tests {
     fn test_validate_rejects_wrong_pipeline_version() {
         let mut envelope = valid_envelope();
         envelope.embedding_version = EMBEDDING_PIPELINE_VERSION + 1;
-        let validated = validate_envelope(envelope, FP);
+        let validated = validate_envelope(envelope, FP, TEST_DIM);
         assert!(validated.entries.is_empty());
     }
 
@@ -276,8 +286,26 @@ mod tests {
     fn test_validate_rejects_wrong_dimension() {
         let mut envelope = valid_envelope();
         envelope.dimension = 7;
-        let validated = validate_envelope(envelope, FP);
+        let validated = validate_envelope(envelope, FP, TEST_DIM);
         assert!(validated.entries.is_empty());
+    }
+
+    #[test]
+    fn test_validate_supports_arbitrary_dimensions_and_detects_provider_dim_change() {
+        for dim in [8, 256, 512, 768] {
+            let mut entries = HashMap::new();
+            entries.insert("notes/a.md".to_string(), entry(&vec![0.25; dim]));
+            let envelope = build_envelope(FP, dim, entries);
+            assert_eq!(envelope.dimension, dim);
+
+            let ok = validate_envelope(envelope.clone(), FP, dim);
+            assert_eq!(ok.entries.len(), 1);
+            assert_eq!(ok.dropped_entries, 0);
+
+            let mismatched = validate_envelope(envelope, FP, dim + 1);
+            assert!(mismatched.entries.is_empty());
+            assert_eq!(mismatched.dropped_entries, 0);
+        }
     }
 
     #[test]
@@ -292,7 +320,7 @@ mod tests {
         infinite.embedding[7] = f32::INFINITY;
         entries.insert("notes/infinite.md".to_string(), infinite);
 
-        let validated = validate_envelope(build_envelope(FP, entries), FP);
+        let validated = validate_envelope(build_envelope(FP, TEST_DIM, entries), FP, TEST_DIM);
         assert_eq!(validated.entries.len(), 1);
         assert!(validated.entries.contains_key("notes/good.md"));
         assert_eq!(validated.dropped_entries, 3);
@@ -306,7 +334,7 @@ mod tests {
         entries.insert("__valid-note.md".to_string(), dim_entry(0.1));
         entries.insert("__query__".to_string(), dim_entry(0.2));
 
-        let validated = validate_envelope(build_envelope(FP, entries), FP);
+        let validated = validate_envelope(build_envelope(FP, TEST_DIM, entries), FP, TEST_DIM);
         assert_eq!(validated.entries.len(), 2);
         assert_eq!(validated.dropped_entries, 0);
     }
@@ -320,16 +348,10 @@ mod tests {
         let mut entries = HashMap::new();
         entries.insert("notes/good.md".to_string(), dim_entry(0.1));
         entries.insert("notes/zero.md".to_string(), dim_entry(0.0));
-        entries.insert(
-            "notes/overflow.md".to_string(),
-            entry(&vec![1e20; EMBEDDING_DIM]),
-        );
-        entries.insert(
-            "notes/underflow.md".to_string(),
-            entry(&vec![1e-25; EMBEDDING_DIM]),
-        );
+        entries.insert("notes/overflow.md".to_string(), entry(&[1e20; TEST_DIM]));
+        entries.insert("notes/underflow.md".to_string(), entry(&[1e-25; TEST_DIM]));
 
-        let validated = validate_envelope(build_envelope(FP, entries), FP);
+        let validated = validate_envelope(build_envelope(FP, TEST_DIM, entries), FP, TEST_DIM);
         assert_eq!(validated.entries.len(), 1);
         assert!(validated.entries.contains_key("notes/good.md"));
         assert_eq!(validated.dropped_entries, 3);
@@ -354,7 +376,7 @@ mod tests {
         assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
 
         let json = tokio::fs::read_to_string(&path).await.unwrap();
-        let validated = decode_cache(json, FP).await.unwrap().unwrap();
+        let validated = decode_cache(json, FP, TEST_DIM).await.unwrap().unwrap();
         assert_eq!(validated.entries.len(), 1);
     }
 
@@ -369,7 +391,7 @@ mod tests {
         // Simulate an interrupted write: truncate the JSON mid-structure.
         let json = tokio::fs::read_to_string(&path).await.unwrap();
         let truncated = &json[..json.len() / 2];
-        let result = decode_cache(truncated.to_string(), FP).await;
+        let result = decode_cache(truncated.to_string(), FP, TEST_DIM).await;
         assert!(result.is_err(), "truncated snapshot must not validate");
     }
 
@@ -382,10 +404,18 @@ mod tests {
             .unwrap();
 
         let json = tokio::fs::read_to_string(&path).await.unwrap();
-        let result = decode_cache(json, "some-other-model").await.unwrap();
+        let result = decode_cache(json.clone(), "some-other-model", TEST_DIM)
+            .await
+            .unwrap();
         assert!(
             result.is_none(),
-            "incompatible envelope must be rejected wholesale"
+            "incompatible model fingerprint must be rejected wholesale"
+        );
+
+        let wrong_dim = decode_cache(json, FP, TEST_DIM * 2).await.unwrap();
+        assert!(
+            wrong_dim.is_none(),
+            "incompatible vector dimension must be rejected wholesale"
         );
     }
 
@@ -404,7 +434,7 @@ mod tests {
                 for round in 0..5 {
                     let mut entries = HashMap::new();
                     entries.insert(format!("notes/w{writer}-{round}.md"), dim_entry(0.25));
-                    encode_and_write_cache(&path, &build_envelope(FP, entries))
+                    encode_and_write_cache(&path, &build_envelope(FP, TEST_DIM, entries))
                         .await
                         .unwrap();
 

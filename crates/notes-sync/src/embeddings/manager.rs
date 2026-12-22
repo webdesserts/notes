@@ -1,7 +1,6 @@
 //! Embedding manager for generating and caching note embeddings.
 
 use anyhow::{Context, Result};
-use semantic_embeddings::SemanticEmbeddings;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -10,17 +9,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::fs;
 use tokio::sync::{Mutex, RwLock};
 
-#[cfg(not(feature = "embedded-model"))]
-use super::download::download_model;
-
 use super::persist::{
     CACHE_FILENAME, CacheEntry, ValidatedCache, build_envelope, decode_cache,
     encode_and_write_cache,
 };
+use super::provider::{CandleProvider, EmbeddingProvider};
 
 /// Manages semantic embeddings for notes.
 ///
-/// Handles model loading, embedding generation, and caching.
+/// Delegates model loading and inference to a pluggable [`EmbeddingProvider`]
+/// while handling content-addressed note caching and atomic persistence.
 ///
 /// The note-embedding cache is persisted across processes: it loads on
 /// initialization and, whenever a completed batch completes while the cache
@@ -30,18 +28,14 @@ use super::persist::{
 /// dimension all match; anything else is recomputed. Query embeddings are
 /// never cached or persisted (see [`Self::encode_query_texts`]).
 pub struct EmbeddingManager {
-    /// The embedding model
-    embeddings: Arc<SemanticEmbeddings>,
+    /// Active embedding backend (default: non-blocking [`CandleProvider`])
+    provider: Arc<dyn EmbeddingProvider>,
     /// Cache of note embeddings: note_path -> (content_hash, embedding)
     cache: RwLock<HashMap<String, CacheEntry>>,
     /// Path to the cache file
     cache_path: PathBuf,
-    /// Whether the model is loaded
-    model_loaded: RwLock<bool>,
-    /// Path to the model directory (used by the runtime HuggingFace download path).
-    /// With `embedded-model` the model is baked into the binary, so this is unused in that build.
-    #[cfg_attr(feature = "embedded-model", allow(dead_code))]
-    model_dir: PathBuf,
+    /// Whether the provider and persisted cache have been initialized
+    initialized: RwLock<bool>,
     /// Monotonic generation counter of cache mutations (inserts and
     /// invalidations). A snapshot commit records the generation it actually
     /// captured, so any later mutation is detectable by plain inequality
@@ -73,19 +67,24 @@ pub struct EmbeddingManager {
 }
 
 impl EmbeddingManager {
-    /// Create a new embedding manager.
+    /// Create a new embedding manager backed by the default [`CandleProvider`].
     ///
-    /// The model will be downloaded automatically if not present.
+    /// The model will be downloaded automatically if not present (unless
+    /// compiled with `embedded-model`).
     pub fn new(vault_path: &Path) -> Self {
         let model_dir = vault_path.join(".obsidian/models/all-MiniLM-L6-v2");
+        Self::with_provider(vault_path, Arc::new(CandleProvider::new(model_dir)))
+    }
+
+    /// Create a new embedding manager backed by an explicit [`EmbeddingProvider`].
+    pub fn with_provider(vault_path: &Path, provider: Arc<dyn EmbeddingProvider>) -> Self {
         let cache_path = vault_path.join(".obsidian").join(CACHE_FILENAME);
 
         Self {
-            embeddings: Arc::new(SemanticEmbeddings::new()),
+            provider,
             cache: RwLock::new(HashMap::new()),
             cache_path,
-            model_loaded: RwLock::new(false),
-            model_dir,
+            initialized: RwLock::new(false),
             mutation_seq: AtomicU64::new(0),
             persisted_seq: AtomicU64::new(0),
             flush_lock: Mutex::new(()),
@@ -95,48 +94,76 @@ impl EmbeddingManager {
         }
     }
 
-    /// Initialize the embedding manager by loading the model.
-    ///
-    /// With `embedded-model` feature: loads model from binary (no network).
-    /// Without: downloads from HuggingFace if not already cached on disk.
+    /// Access the underlying embedding provider metadata and capabilities.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by downstream slices N2b/N3/N4b/N6a")
+    )]
+    pub fn provider(&self) -> &dyn EmbeddingProvider {
+        self.provider.as_ref()
+    }
+
+    /// Embedding vector dimension produced by the active provider.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by downstream slices N2b/N3/N4b/N6a")
+    )]
+    pub fn dim(&self) -> usize {
+        self.provider.dim()
+    }
+
+    /// Maximum input token length configured on the active provider.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by downstream slices N2b/N3/N4b/N6a")
+    )]
+    pub fn max_tokens(&self) -> usize {
+        self.provider.max_tokens()
+    }
+
+    /// Canonical model identifier of the active provider.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by downstream slices N2b/N3/N4b/N6a")
+    )]
+    pub fn model_id(&self) -> &str {
+        self.provider.model_id()
+    }
+
+    /// Initialize the embedding manager by initializing the active provider
+    /// and loading any compatible on-disk cache.
     ///
     /// Uses write lock for the entire operation to prevent race conditions.
     pub async fn initialize(&self) -> Result<()> {
         // Hold write lock for entire initialization to prevent TOCTOU race
-        let mut loaded = self.model_loaded.write().await;
-        if *loaded {
+        let mut initialized = self.initialized.write().await;
+        if *initialized {
             return Ok(());
         }
 
-        #[cfg(feature = "embedded-model")]
-        {
-            self.embeddings
-                .load_embedded_model()
-                .context("Failed to load embedded model")?;
-            tracing::info!("Loaded embedded model");
-        }
-
-        #[cfg(not(feature = "embedded-model"))]
-        {
-            download_model(&self.model_dir).await?;
-            self.embeddings
-                .load_model_from_dir(&self.model_dir)
-                .context("Failed to load embedding model")?;
-            tracing::info!("Loaded model from disk");
-        }
-
-        *loaded = true;
+        self.provider
+            .initialize()
+            .await
+            .context("Failed to initialize embedding provider")?;
 
         // Load cache from disk
         self.load_cache().await?;
 
-        tracing::info!("Embedding manager initialized");
+        *initialized = true;
+
+        tracing::info!(
+            provider = self.provider.provider_id(),
+            model_id = self.provider.model_id(),
+            dim = self.provider.dim(),
+            max_tokens = self.provider.max_tokens(),
+            "Embedding manager initialized"
+        );
         Ok(())
     }
 
-    /// Ensure the model is loaded before use.
+    /// Ensure the provider and cache are initialized before use.
     async fn ensure_loaded(&self) -> Result<()> {
-        if !*self.model_loaded.read().await {
+        if !*self.initialized.read().await {
             self.initialize().await?;
         }
         Ok(())
@@ -151,7 +178,7 @@ impl EmbeddingManager {
         self.ensure_loaded().await?;
         let mut results = Vec::with_capacity(texts.len());
         for text in texts {
-            let embedding = self.embeddings.encode(text)?;
+            let embedding = self.provider.embed_query(text).await?;
             self.encoded_text_count.fetch_add(1, Ordering::Relaxed);
             results.push(embedding);
         }
@@ -160,17 +187,18 @@ impl EmbeddingManager {
 
     /// Get embeddings for multiple notes in batch.
     ///
-    /// Cached entries are reused when the note content hash matches; misses
-    /// are computed in chunks. On successful completion the cache is persisted
-    /// if this batch mutated it — or if a prior invalidation (note edit or
-    /// delete) left it dirty, which the next completed batch flushes even when
-    /// that batch had only cache hits.
+    /// Cached entries are reused when the note content hash and vector
+    /// dimension match; misses are computed in chunks. On successful completion
+    /// the cache is persisted if this batch mutated it — or if a prior
+    /// invalidation (note edit or delete) left it dirty, which the next
+    /// completed batch flushes even when that batch had only cache hits.
     pub async fn get_embeddings_batch(
         &self,
         notes: &[(String, String)], // (path, content)
     ) -> Result<Vec<(String, Vec<f32>)>> {
         self.ensure_loaded().await?;
 
+        let expected_dim = self.provider.dim();
         let mut results = Vec::with_capacity(notes.len());
         let mut to_compute: Vec<(String, String, String)> = Vec::new(); // (path, content, content_hash)
 
@@ -182,6 +210,7 @@ impl EmbeddingManager {
 
                 if let Some(entry) = cache.get(path)
                     && entry.content_hash == content_hash
+                    && entry.embedding.len() == expected_dim
                 {
                     results.push((path.clone(), entry.embedding.clone()));
                     continue;
@@ -205,11 +234,11 @@ impl EmbeddingManager {
 
             let mut computed = 0;
             for chunk in to_compute.chunks(CHUNK_SIZE) {
-                let texts: Vec<String> = chunk
+                let texts: Vec<&str> = chunk
                     .iter()
-                    .map(|(_, content, _)| content.clone())
+                    .map(|(_, content, _)| content.as_str())
                     .collect();
-                let embeddings = self.embeddings.encode_batch(&texts)?;
+                let embeddings = self.provider.embed_documents(&texts).await?;
                 self.encoded_text_count
                     .fetch_add(texts.len() as u64, Ordering::Relaxed);
 
@@ -282,9 +311,10 @@ impl EmbeddingManager {
         let _guard = self.flush_lock.lock().await;
 
         let fingerprint = self
-            .embeddings
+            .provider
             .model_fingerprint()
             .context("model fingerprint unavailable; cannot persist embedding cache")?;
+        let dimension = self.provider.dim();
 
         // Capture the snapshot and its generation coherently under one short
         // read lock: a concurrent batch holds the write lock across both its
@@ -295,7 +325,7 @@ impl EmbeddingManager {
             (cache.clone(), seq)
         };
 
-        let envelope = build_envelope(&fingerprint, snapshot);
+        let envelope = build_envelope(&fingerprint, dimension, snapshot);
         encode_and_write_cache(&self.cache_path, &envelope).await?;
 
         // Test-only gate pausing between the write and the commit, exposing
@@ -333,10 +363,11 @@ impl EmbeddingManager {
             return Ok(());
         }
 
-        let Some(fingerprint) = self.embeddings.model_fingerprint() else {
+        let Some(fingerprint) = self.provider.model_fingerprint() else {
             tracing::warn!("Model fingerprint unavailable; skipping embedding cache load");
             return Ok(());
         };
+        let expected_dim = self.provider.dim();
 
         let json = match fs::read_to_string(&self.cache_path).await {
             Ok(json) => json,
@@ -349,7 +380,7 @@ impl EmbeddingManager {
             }
         };
 
-        match decode_cache(json, &fingerprint).await {
+        match decode_cache(json, &fingerprint, expected_dim).await {
             Ok(Some(ValidatedCache {
                 entries,
                 dropped_entries,
@@ -407,7 +438,7 @@ impl EmbeddingManager {
 
     /// Compute cosine similarity between two embeddings.
     pub fn cosine_similarity(a: &[f32], b: &[f32]) -> Result<f32> {
-        SemanticEmbeddings::cosine_similarity(a, b)
+        semantic_embeddings::cosine_similarity(a, b)
     }
 }
 
@@ -421,6 +452,8 @@ fn compute_hash(content: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::embeddings::persist::CacheEnvelope;
+    use crate::embeddings::provider::StubEmbeddingProvider;
 
     #[test]
     fn test_compute_hash() {
@@ -432,6 +465,64 @@ mod tests {
         assert_ne!(hash1, hash3);
         assert_eq!(hash1.len(), 64); // SHA-256 hex = 64 chars
     }
+
+    #[tokio::test]
+    async fn test_manager_supports_dynamic_dimensions_and_reuses_cache() {
+        let vault = tempfile::tempdir().unwrap();
+        let notes = vec![
+            ("knowledge/rust.md".to_string(), "Rust ownership".to_string()),
+            ("knowledge/sql.md".to_string(), "SQLite FTS5".to_string()),
+        ];
+
+        let provider = Arc::new(StubEmbeddingProvider::new(16));
+        let first = EmbeddingManager::with_provider(vault.path(), provider);
+        assert_eq!(first.provider().provider_id(), "stub");
+        assert_eq!(first.model_id(), "stub-model-16d");
+        assert_eq!(first.dim(), 16);
+        assert_eq!(first.max_tokens(), 512);
+
+        let first_results = first.get_embeddings_batch(&notes).await.unwrap();
+        assert_eq!(first_results.len(), 2);
+        assert!(first_results.iter().all(|(_, v)| v.len() == 16));
+        assert_eq!(first.encoded_text_count(), 2);
+
+        let cache_json =
+            std::fs::read_to_string(vault.path().join(".obsidian").join(CACHE_FILENAME)).unwrap();
+        let envelope: CacheEnvelope = serde_json::from_str(&cache_json).unwrap();
+        assert_eq!(envelope.dimension, 16);
+
+        // Fresh manager with same dim + fingerprint reuses cache with 0 re-encodings.
+        let second =
+            EmbeddingManager::with_provider(vault.path(), Arc::new(StubEmbeddingProvider::new(16)));
+        let second_results = second.get_embeddings_batch(&notes).await.unwrap();
+        assert_eq!(second.encoded_text_count(), 0);
+        assert_eq!(first_results, second_results);
+    }
+
+    #[tokio::test]
+    async fn test_manager_rebuilds_cache_on_dimension_mismatch() {
+        let vault = tempfile::tempdir().unwrap();
+        let notes = vec![("knowledge/a.md".to_string(), "alpha".to_string())];
+
+        let p16 = Arc::new(StubEmbeddingProvider::new(16).with_fingerprint("shared-fp"));
+        let first = EmbeddingManager::with_provider(vault.path(), p16);
+        let first_res = first.get_embeddings_batch(&notes).await.unwrap();
+        assert_eq!(first_res[0].1.len(), 16);
+        assert_eq!(first.encoded_text_count(), 1);
+
+        // Even with an identical model fingerprint, a different dimension must
+        // invalidate the cached snapshot and recompute cleanly.
+        let p32 = Arc::new(StubEmbeddingProvider::new(32).with_fingerprint("shared-fp"));
+        let second = EmbeddingManager::with_provider(vault.path(), p32);
+        let second_res = second.get_embeddings_batch(&notes).await.unwrap();
+        assert_eq!(second.encoded_text_count(), 1);
+        assert_eq!(second_res[0].1.len(), 32);
+
+        let cache_json =
+            std::fs::read_to_string(vault.path().join(".obsidian").join(CACHE_FILENAME)).unwrap();
+        let envelope: CacheEnvelope = serde_json::from_str(&cache_json).unwrap();
+        assert_eq!(envelope.dimension, 32);
+    }
 }
 
 /// Model-bearing tests for cache persistence and recovery. These exercise the
@@ -441,7 +532,7 @@ mod tests {
 /// `embedded-model` feature is enabled:
 ///
 /// ```text
-/// cargo test -p memory --features embedded-model
+/// cargo test -p notes-sync --features embedded-model
 /// ```
 #[cfg(all(test, feature = "embedded-model"))]
 mod persistence_tests {
@@ -449,7 +540,6 @@ mod persistence_tests {
     use crate::embeddings::persist::{
         CACHE_FILENAME, CACHE_FORMAT_VERSION, CacheEnvelope, EMBEDDING_PIPELINE_VERSION,
     };
-    use semantic_embeddings::EMBEDDING_DIM;
     use std::sync::Arc;
 
     fn note(path: &str, content: &str) -> (String, String) {
@@ -774,6 +864,7 @@ mod persistence_tests {
         let notes = demo_notes();
 
         let first = new_manager(vault.path()).await;
+        let dim = first.dim();
         first.get_embeddings_batch(&notes).await.unwrap();
         drop(first);
 
@@ -784,17 +875,17 @@ mod persistence_tests {
             .entries
             .get_mut("knowledge/rust.md")
             .unwrap()
-            .embedding = vec![0.0; EMBEDDING_DIM];
+            .embedding = vec![0.0; dim];
         envelope
             .entries
             .get_mut("knowledge/gardening.md")
             .unwrap()
-            .embedding = vec![1e20; EMBEDDING_DIM];
+            .embedding = vec![1e20; dim];
         envelope
             .entries
             .get_mut("episodes/2026-09-04.md")
             .unwrap()
-            .embedding = vec![1e-25; EMBEDDING_DIM];
+            .embedding = vec![1e-25; dim];
         write_envelope(vault.path(), &envelope);
 
         let second = new_manager(vault.path()).await;
@@ -817,7 +908,7 @@ mod persistence_tests {
         let republished = read_envelope(vault.path());
         assert_ne!(
             republished.entries["knowledge/rust.md"].embedding,
-            vec![0.0; EMBEDDING_DIM]
+            vec![0.0; dim]
         );
     }
 
@@ -912,10 +1003,11 @@ mod persistence_tests {
         assert_eq!(preload_results.len(), 60);
         assert_eq!(search_results.len(), 10);
 
+        let dim = manager.dim();
         let envelope = read_envelope(vault.path());
         assert_eq!(envelope.format_version, CACHE_FORMAT_VERSION);
         assert_eq!(envelope.embedding_version, EMBEDDING_PIPELINE_VERSION);
-        assert_eq!(envelope.dimension, EMBEDDING_DIM);
+        assert_eq!(envelope.dimension, dim);
         assert!(!envelope.model_fingerprint.is_empty());
         assert_eq!(
             envelope.entries.len(),
@@ -923,7 +1015,7 @@ mod persistence_tests {
             "completed preload fully persisted"
         );
         for (path, entry) in &envelope.entries {
-            assert_eq!(entry.embedding.len(), EMBEDDING_DIM, "consistent {path}");
+            assert_eq!(entry.embedding.len(), dim, "consistent {path}");
             assert!(
                 entry.embedding.iter().all(|v| v.is_finite()),
                 "finite {path}"
@@ -942,7 +1034,7 @@ mod persistence_tests {
             .await
             .unwrap();
         assert_eq!(embeddings.len(), 1);
-        assert_eq!(embeddings[0].len(), EMBEDDING_DIM);
+        assert_eq!(embeddings[0].len(), manager.dim());
 
         assert_eq!(manager.encoded_text_count(), 1);
         assert!(!vault.path().join(".obsidian").join(CACHE_FILENAME).exists());

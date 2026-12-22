@@ -13,7 +13,6 @@ use super::common::normalize_vault_path;
 use crate::embeddings::EmbeddingManager;
 use crate::graph::GraphIndex;
 use crate::graph::pagerank::{personalized_pagerank, resolve_note_ref};
-use semantic_embeddings::{EMBEDDING_DIM, Embedding};
 
 /// Regex for extracting [[wiki-links]] from query text
 static WIKI_LINK_RE: Lazy<Regex> =
@@ -108,7 +107,7 @@ struct QueryContext {
     /// (path, embedding) for every note in the vault
     note_embeddings: Vec<(String, Vec<f32>)>,
     /// None when there is neither text nor a resolvable reference
-    query_embedding: Option<Embedding>,
+    query_embedding: Option<Vec<f32>>,
     /// Personalized PageRank from all seeds at once, keyed by path
     graph_scores: HashMap<String, f64>,
 }
@@ -470,7 +469,7 @@ async fn build_query_embedding(
     seed_paths: &[String],
     note_refs: &[String],
     remaining_text: &str,
-) -> Result<Option<Embedding>> {
+) -> Result<Option<Vec<f32>>> {
     let mut vectors: Vec<Vec<f32>> = note_embeddings
         .iter()
         .filter(|(path, _)| seed_paths.contains(path))
@@ -494,12 +493,14 @@ async fn build_query_embedding(
     Ok(average(&vectors))
 }
 
-/// Element-wise mean of embeddings, None for an empty list.
-fn average(vectors: &[Vec<f32>]) -> Option<Embedding> {
-    if vectors.is_empty() {
+/// Element-wise mean of embeddings, `None` for an empty list, zero-length
+/// vectors, or mismatched dimensions.
+fn average(vectors: &[Vec<f32>]) -> Option<Vec<f32>> {
+    let dim = vectors.first()?.len();
+    if dim == 0 || vectors.iter().any(|v| v.len() != dim) {
         return None;
     }
-    let mut combined: Embedding = vec![0.0; EMBEDDING_DIM];
+    let mut combined = vec![0.0; dim];
     for vector in vectors {
         for (sum, val) in combined.iter_mut().zip(vector) {
             *sum += val;
@@ -821,23 +822,29 @@ mod tests {
     }
 
     /// Query text (and the ref-name fallback) is encoded ephemerally: neither
-    /// path writes a `__query__` entry into the persisted note cache.
+    /// path writes a `__query__` entry into the persisted note cache, and
+    /// arbitrary provider dimensions work without hardcoded 384 assumptions.
     #[tokio::test]
     async fn test_build_query_embedding_does_not_persist_queries() {
+        use crate::embeddings::provider::StubEmbeddingProvider;
+        use std::sync::Arc;
+
         let vault = tempfile::tempdir().unwrap();
-        let manager = EmbeddingManager::new(vault.path());
+        let dim = 24;
+        let manager =
+            EmbeddingManager::with_provider(vault.path(), Arc::new(StubEmbeddingProvider::new(dim)));
         manager.initialize().await.unwrap();
 
         let text = build_query_embedding(&manager, &[], &[], &[], "keep tomatoes alive")
             .await
             .unwrap();
-        assert_eq!(text.map(|e| e.len()), Some(EMBEDDING_DIM));
+        assert_eq!(text.map(|e| e.len()), Some(dim));
 
         let refs = vec!["Unresolved Note".to_string()];
         let fallback = build_query_embedding(&manager, &[], &[], &refs, "")
             .await
             .unwrap();
-        assert_eq!(fallback.map(|e| e.len()), Some(EMBEDDING_DIM));
+        assert_eq!(fallback.map(|e| e.len()), Some(dim));
 
         assert_eq!(manager.encoded_text_count(), 2);
         assert!(
@@ -924,8 +931,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_prepare_filters_excluded_folder_seeds_unless_opted_in() {
+        use crate::embeddings::provider::StubEmbeddingProvider;
+        use std::sync::Arc;
+
         let vault = tempfile::tempdir().unwrap();
-        let manager = EmbeddingManager::new(vault.path());
+        let manager =
+            EmbeddingManager::with_provider(vault.path(), Arc::new(StubEmbeddingProvider::new(16)));
         manager.initialize().await.unwrap();
 
         let mut graph = GraphIndex::new();
@@ -966,11 +977,17 @@ mod tests {
     #[test]
     fn test_average() {
         assert!(average(&[]).is_none());
-        let mut a = vec![0.0; EMBEDDING_DIM];
-        let mut b = vec![0.0; EMBEDDING_DIM];
-        a[0] = 1.0;
-        b[0] = 3.0;
-        let avg = average(&[a, b]).unwrap();
-        assert!((avg[0] - 2.0).abs() < 1e-6);
+        assert!(average(&[vec![]]).is_none());
+        assert!(average(&[vec![1.0, 2.0], vec![1.0]]).is_none());
+
+        for dim in [4, 16, 512] {
+            let mut a = vec![0.0; dim];
+            let mut b = vec![0.0; dim];
+            a[0] = 1.0;
+            b[0] = 3.0;
+            let avg = average(&[a, b]).unwrap();
+            assert_eq!(avg.len(), dim);
+            assert!((avg[0] - 2.0).abs() < 1e-6);
+        }
     }
 }

@@ -4944,6 +4944,7 @@ dependencies = [
  "sha2 0.10.9",
  "sync-daemon",
  "tempfile",
+ "thiserror 2.0.18",
  "tokio",
  "tower",
  "tracing",
