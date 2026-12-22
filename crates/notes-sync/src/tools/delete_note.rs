@@ -11,14 +11,33 @@ use crate::storage::{Storage, StorageError};
 
 /// Execute the DeleteNote tool.
 ///
-/// Permanently deletes a note from the vault.
+/// Permanently deletes a note from the vault and removes it synchronously from
+/// the link graph.
 /// Uses graph-aware resolution so plain names find notes in subdirectories.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "convenience wrapper used by unit tests; MemoryServer calls execute_with_path"
+    )
+)]
 pub async fn execute<S: Storage>(
     vault_path: &Path,
     storage: &S,
     graph: &RwLock<GraphIndex>,
     note: &str,
 ) -> Result<CallToolResult, ErrorData> {
+    let (result, _deleted_path) = execute_with_path(vault_path, storage, graph, note).await?;
+    Ok(result)
+}
+
+/// Execute the DeleteNote tool and return `(CallToolResult, deleted_relative_path)`.
+pub async fn execute_with_path<S: Storage>(
+    vault_path: &Path,
+    storage: &S,
+    graph: &RwLock<GraphIndex>,
+    note: &str,
+) -> Result<(CallToolResult, String), ErrorData> {
     let (uri, exists) = {
         let graph_read = graph.read().await;
         resolve_note_uri(storage, &graph_read, note)
@@ -28,11 +47,10 @@ pub async fn execute<S: Storage>(
             })?
     };
 
+    let rel_path = ensure_markdown_extension(&uri);
+
     if !exists {
-        let file_path = vault_path
-            .join(ensure_markdown_extension(&uri))
-            .to_string_lossy()
-            .to_string();
+        let file_path = vault_path.join(&rel_path).to_string_lossy().to_string();
         return Err(ErrorData::invalid_params(
             format!(
                 "Note not found: {}. Cannot delete a note that doesn't exist.\n\
@@ -43,10 +61,7 @@ pub async fn execute<S: Storage>(
         ));
     }
 
-    let file_path = vault_path
-        .join(ensure_markdown_extension(&uri))
-        .to_string_lossy()
-        .to_string();
+    let file_path = vault_path.join(&rel_path).to_string_lossy().to_string();
 
     // Delete the note
     storage.delete(&uri).await.map_err(|e| match e {
@@ -64,6 +79,12 @@ pub async fn execute<S: Storage>(
     // Extract display name from the URI (last path component)
     let display_name = uri.rsplit('/').next().unwrap_or(&uri);
 
+    // Reflect the deletion synchronously in the graph index (matching move_note).
+    if !display_name.is_empty() {
+        let mut g = graph.write().await;
+        g.remove_note(display_name, Path::new(&rel_path));
+    }
+
     let text = format!(
         "Deleted note: {}\n\n\
          **URI:** memory:{}\n\
@@ -72,7 +93,7 @@ pub async fn execute<S: Storage>(
         display_name, uri, file_path
     );
 
-    Ok(CallToolResult::success(vec![Content::text(text)]))
+    Ok((CallToolResult::success(vec![Content::text(text)]), rel_path))
 }
 
 #[cfg(test)]

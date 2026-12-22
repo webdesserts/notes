@@ -2,7 +2,7 @@
 //!
 //! Unauthenticated GETs: `/health` (wire-compatible with the 0.6.2 daemon's
 //! `:8082/health` probe), `/status` and `/update/check`. The mutating POSTs
-//! (`/daemon/restart`, `/app/restart`, `/app/update`) require
+//! (`/daemon/restart`, `/app/restart`, `/app/update`, `/index/rebuild`) require
 //! `Authorization: Bearer <admin.token>`, compared in constant time.
 
 use std::future::Future;
@@ -16,6 +16,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use notes::index::IndexStatus;
 use serde_json::{Value, json};
 use tauri::AppHandle;
 use tauri_plugin_updater::UpdaterExt;
@@ -42,6 +43,8 @@ pub trait ControlOps: Send + Sync + 'static {
     fn check_update(&self) -> BoxFuture<'_, Result<Option<String>, OpError>>;
     /// Spawn download → install → relaunch; `Ok(false)` when already up to date.
     fn install_update(&self) -> BoxFuture<'_, Result<bool, OpError>>;
+    /// Trigger a full generation rebuild + atomic swap on the running `IndexWorker`.
+    fn rebuild_index(&self) -> BoxFuture<'_, Result<IndexStatus, OpError>>;
 }
 
 /// Production [`ControlOps`] over the Tauri app and its [`DaemonHost`](crate::daemon_host::DaemonHost).
@@ -127,6 +130,10 @@ impl ControlOps for TauriOps {
             Ok(true)
         })
     }
+
+    fn rebuild_index(&self) -> BoxFuture<'_, Result<IndexStatus, OpError>> {
+        Box::pin(self.host.rebuild_index())
+    }
 }
 
 #[derive(Clone)]
@@ -145,6 +152,7 @@ pub fn router(ops: Arc<dyn ControlOps>, token: String, version: String) -> Route
         .route("/daemon/restart", post(daemon_restart))
         .route("/app/restart", post(app_restart))
         .route("/app/update", post(app_update))
+        .route("/index/rebuild", post(index_rebuild))
         .with_state(Ctx {
             ops,
             token: token.into(),
@@ -310,6 +318,23 @@ async fn app_update(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
     }
 }
 
+async fn index_rebuild(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &ctx.token) {
+        return error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match ctx.ops.rebuild_index().await {
+        Ok(index_status) => Json(json!({
+            "ok": true,
+            "index": index_status,
+        }))
+        .into_response(),
+        Err((status, message)) => {
+            warn!("Index rebuild failed: {message}");
+            error(status, message)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,6 +348,22 @@ mod tests {
         running: AtomicBool,
         restarts: AtomicUsize,
         app_restarts: AtomicUsize,
+        index_rebuilds: AtomicUsize,
+        fail_rebuild: AtomicBool,
+    }
+
+    impl Fake {
+        fn sample_index_status(&self) -> IndexStatus {
+            IndexStatus {
+                state: notes::index::IndexState::Idle,
+                indexed_notes: 42,
+                indexed_chunks: 128,
+                pending_jobs: 0,
+                provider: "local-onnx".to_string(),
+                model_id: "onnx-community/bge-small-en-v1.5-ONNX".to_string(),
+                last_error: None,
+            }
+        }
     }
 
     impl ControlOps for Fake {
@@ -333,7 +374,16 @@ mod tests {
             true
         }
         fn status(&self) -> Value {
-            json!({ "daemon_running": self.daemon_running(), "peer_count": 2 })
+            let index = if self.daemon_running() {
+                serde_json::to_value(self.sample_index_status()).ok()
+            } else {
+                None
+            };
+            json!({
+                "daemon_running": self.daemon_running(),
+                "peer_count": 2,
+                "index": index,
+            })
         }
         fn restart_daemon(&self) -> BoxFuture<'_, Result<()>> {
             Box::pin(async move {
@@ -349,6 +399,24 @@ mod tests {
         }
         fn install_update(&self) -> BoxFuture<'_, Result<bool, OpError>> {
             Box::pin(async { Ok(false) })
+        }
+        fn rebuild_index(&self) -> BoxFuture<'_, Result<IndexStatus, OpError>> {
+            Box::pin(async move {
+                if !self.daemon_running() {
+                    return Err((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "daemon or search index worker is not running".to_string(),
+                    ));
+                }
+                if self.fail_rebuild.load(SeqCst) {
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "mock rebuild failure".to_string(),
+                    ));
+                }
+                self.index_rebuilds.fetch_add(1, SeqCst);
+                Ok(self.sample_index_status())
+            })
         }
     }
 
@@ -450,6 +518,16 @@ mod tests {
         assert_eq!(v["autostart_enabled"], true);
         assert_eq!(v["daemon_running"], true);
         assert_eq!(v["peer_count"], 2);
+        assert_eq!(v["index"]["state"], "idle");
+        assert_eq!(v["index"]["indexed_notes"], 42);
+        assert_eq!(v["index"]["indexed_chunks"], 128);
+        assert_eq!(v["index"]["pending_jobs"], 0);
+        assert_eq!(v["index"]["provider"], "local-onnx");
+        assert_eq!(
+            v["index"]["model_id"],
+            "onnx-community/bge-small-en-v1.5-ONNX"
+        );
+        assert!(v["index"]["last_error"].is_null());
 
         let (code, body) = request(addr, "GET", "/update/check", None).await;
         assert_eq!(code, 200);
@@ -464,7 +542,12 @@ mod tests {
         let fake = Arc::new(Fake::default());
         let (addr, _token) = start(fake.clone()).await;
         let wrong = "b".repeat(64);
-        for path in ["/daemon/restart", "/app/restart", "/app/update"] {
+        for path in [
+            "/daemon/restart",
+            "/app/restart",
+            "/app/update",
+            "/index/rebuild",
+        ] {
             for auth in [None, Some(wrong.as_str()), Some("short")] {
                 let (code, body) = request(addr, "POST", path, auth).await;
                 assert_eq!(code, 401, "{path} {auth:?}");
@@ -476,6 +559,7 @@ mod tests {
         }
         assert_eq!(fake.restarts.load(SeqCst), 0);
         assert_eq!(fake.app_restarts.load(SeqCst), 0);
+        assert_eq!(fake.index_rebuilds.load(SeqCst), 0);
 
         let (code, body) = request(addr, "POST", "/daemon/restart", Some(TOKEN)).await;
         assert_eq!(
@@ -494,6 +578,29 @@ mod tests {
                 json!({ "ok": true, "updating": false, "reason": "up to date" })
             )
         );
+
+        // `POST /index/rebuild` returns 503 while daemon is stopped.
+        let (code, body) = request(addr, "POST", "/index/rebuild", Some(TOKEN)).await;
+        assert_eq!(code, 503);
+        assert_eq!(parse(&body)["ok"], false);
+        assert_eq!(fake.index_rebuilds.load(SeqCst), 0);
+
+        // Once daemon is running, authenticated `POST /index/rebuild` succeeds with IndexStatus.
+        fake.running.store(true, SeqCst);
+        let (code, body) = request(addr, "POST", "/index/rebuild", Some(TOKEN)).await;
+        assert_eq!(code, 200);
+        let parsed = parse(&body);
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["index"]["state"], "idle");
+        assert_eq!(parsed["index"]["indexed_notes"], 42);
+        assert_eq!(parsed["index"]["indexed_chunks"], 128);
+        assert_eq!(fake.index_rebuilds.load(SeqCst), 1);
+
+        // Rebuild errors surface cleanly as HTTP 500 JSON.
+        fake.fail_rebuild.store(true, SeqCst);
+        let (code, body) = request(addr, "POST", "/index/rebuild", Some(TOKEN)).await;
+        assert_eq!(code, 500);
+        assert_eq!(parse(&body)["ok"], false);
     }
 
     #[test]

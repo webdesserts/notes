@@ -5225,6 +5225,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokenizers 1.0.0",
  "tokio",
+ "tokio-util",
  "toml 0.8.23",
  "tower",
  "tracing",

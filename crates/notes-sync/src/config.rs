@@ -385,15 +385,38 @@ pub struct SharedConfigFile {
 
 /// Resolve the shared `config.toml` path (`NOTES_CONFIG_DIR` override or XDG via `app-config`).
 pub fn resolve_config_file_path() -> Result<PathBuf, ConfigError> {
+    Ok(resolve_config_dir()?.join("config.toml"))
+}
+
+/// Resolve the shared config directory (`NOTES_CONFIG_DIR` override or XDG via `app-config`).
+pub fn resolve_config_dir() -> Result<PathBuf, ConfigError> {
     if let Some(dir) = std::env::var_os(NOTES_CONFIG_DIR_ENV).filter(|d| !d.is_empty()) {
-        return Ok(PathBuf::from(dir).join("config.toml"));
+        return Ok(PathBuf::from(dir));
     }
     let app = AppPaths::resolve_with(
         "notes",
         &ResolveOptions::new().env_prefix(NOTES_XDG_ENV_PREFIX),
     )
     .map_err(|e| ConfigError::ResolvePaths(e.to_string()))?;
-    Ok(app.config_dir().join("config.toml"))
+    Ok(app.config_dir().to_path_buf())
+}
+
+/// Resolve the shared state directory (`<NOTES_CONFIG_DIR>/state` override or XDG via `app-config`).
+pub fn resolve_state_dir() -> Result<PathBuf, ConfigError> {
+    if let Some(dir) = std::env::var_os(NOTES_CONFIG_DIR_ENV).filter(|d| !d.is_empty()) {
+        return Ok(PathBuf::from(dir).join("state"));
+    }
+    let app = AppPaths::resolve_with(
+        "notes",
+        &ResolveOptions::new().env_prefix(NOTES_XDG_ENV_PREFIX),
+    )
+    .map_err(|e| ConfigError::ResolvePaths(e.to_string()))?;
+    Ok(app.state_dir().to_path_buf())
+}
+
+/// Resolve the `:8082` control API bearer token path (`<config_dir>/admin.token`).
+pub fn resolve_admin_token_path() -> Result<PathBuf, ConfigError> {
+    Ok(resolve_config_dir()?.join("admin.token"))
 }
 
 /// Server configuration for the Obsidian vault.

@@ -32,28 +32,22 @@ const DEFAULT_TOLERANCE: f64 = 1e-6;
 const DEFAULT_MAX_ITER: usize = 100;
 
 /// Two-tier PPR damping factor (Plan §3.1.4).
-#[allow(dead_code)]
 pub const PPR_DAMPING: f32 = 0.85;
 
 /// Two-tier PPR L1 convergence tolerance (Plan §3.1.4).
-#[allow(dead_code)]
 pub const PPR_TOLERANCE: f32 = 1e-4;
 
 /// Two-tier PPR maximum power iterations (Plan §3.1.4).
-#[allow(dead_code)]
 pub const PPR_MAX_ITER: usize = 25;
 
 /// Gate G1 locked half-saturation constant `P_0.5 = 0.05` for `s_graph = ppr / (ppr + P_0.5)`.
-#[allow(dead_code)]
 pub const PPR_HALF_SATURATION: f32 = 0.05;
 
 /// Discount applied when landing a `Note`-level PPR score onto its best section
 /// (`raw_ppr = max(ppr[s*], NOTE_LANDING_DISCOUNT * ppr[n])`).
-#[allow(dead_code)]
 pub const NOTE_LANDING_DISCOUNT: f32 = 0.85;
 
 /// A weighted seed node for two-tier Personalized PageRank.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WeightedSeed {
     /// Dense node ID in [`GraphSnapshot`] (`0..note_count` for Note,
@@ -64,7 +58,6 @@ pub struct WeightedSeed {
 }
 
 /// Configuration for privacy-masked 1-pass two-tier Personalized PageRank.
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct TwoTierPprConfig {
     pub damping: f32,
@@ -92,7 +85,6 @@ impl Default for TwoTierPprConfig {
 }
 
 /// Output of a 1-pass privacy-masked two-tier Personalized PageRank run.
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct TwoTierPprResult {
     /// Raw converged PPR mass per `Note` node (`len == snapshot.note_count()`).
@@ -107,8 +99,16 @@ pub struct TwoTierPprResult {
     /// Dense `Section` node IDs that were directly seeded.
     pub seeded_section_nodes: HashSet<u32>,
     /// Number of power iterations executed.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "diagnostic convergence metric inspected in tests")
+    )]
     pub iterations: usize,
     /// Whether L1 delta converged below `config.tolerance`.
+    #[expect(
+        dead_code,
+        reason = "diagnostic convergence flag retained on TwoTierPprResult"
+    )]
     pub converged: bool,
 }
 
@@ -116,7 +116,6 @@ pub struct TwoTierPprResult {
 ///
 /// Maps raw PPR mass into `[0.0, 1.0)` without per-query max-normalization so
 /// distant neighbors never inflate to `1.0`.
-#[allow(dead_code)]
 pub fn saturate_ppr(raw_ppr: f32) -> f32 {
     if !raw_ppr.is_finite() || raw_ppr <= 0.0 {
         return 0.0;
@@ -141,7 +140,6 @@ pub fn saturate_ppr(raw_ppr: f32) -> f32 {
 ///   `[[#Heading]]` edges and external backlinks still propagate). Parent notes
 ///   of seeded sections are also zeroed in `note_scores` so they never land
 ///   back onto themselves.
-#[allow(dead_code)]
 pub fn ppr_two_tier(
     snapshot: &GraphSnapshot,
     seeds: &[WeightedSeed],
@@ -364,7 +362,13 @@ pub fn ppr_two_tier(
 /// against `graph` before splitting on `#` from right to left. A `|alias`
 /// suffix is ignored. A path that does not exist resolves to nothing (it does
 /// not fall back to a name lookup).
-#[allow(dead_code)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "legacy whole-note reference resolver retained for compatibility tests"
+    )
+)]
 pub fn resolve_note_ref(graph: &GraphIndex, note_ref: &str) -> Vec<String> {
     let trimmed = note_ref.trim();
     let without_scheme = trimmed.strip_prefix("notes:").unwrap_or(trimmed);
@@ -398,7 +402,13 @@ pub fn resolve_note_ref(graph: &GraphIndex, note_ref: &str) -> Vec<String> {
     Vec::new()
 }
 
-#[allow(dead_code)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "legacy whole-note reference helper retained for compatibility tests"
+    )
+)]
 fn resolve_note_ref_candidate(graph: &GraphIndex, candidate: &str) -> Vec<String> {
     let trimmed = candidate.trim().trim_start_matches('/');
     let stem = trimmed.strip_suffix(".md").unwrap_or(trimmed);
@@ -432,7 +442,13 @@ fn resolve_note_ref_candidate(graph: &GraphIndex, candidate: &str) -> Vec<String
 /// - Random walks start at the seed nodes (restart probability split evenly)
 /// - At each step: 85% follow random link, 15% restart at a seed
 /// - Iterate until convergence or max iterations
-#[allow(dead_code)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "legacy whole-note PageRank retained for compatibility tests"
+    )
+)]
 pub fn personalized_pagerank(graph: &GraphIndex, seed_paths: &[String]) -> HashMap<String, f64> {
     personalized_pagerank_with_params(
         graph,
@@ -444,7 +460,13 @@ pub fn personalized_pagerank(graph: &GraphIndex, seed_paths: &[String]) -> HashM
 }
 
 /// Compute Personalized PageRank with custom parameters.
-#[allow(dead_code)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "legacy whole-note PageRank retained for compatibility tests"
+    )
+)]
 pub fn personalized_pagerank_with_params(
     graph: &GraphIndex,
     seed_paths: &[String],

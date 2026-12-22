@@ -7,8 +7,10 @@ use rmcp::{
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
 
 use rmcp::transport::streamable_http_server::{
     StreamableHttpService, session::local::LocalSessionManager,
@@ -28,12 +30,13 @@ mod watcher;
 use notes_core::sections;
 use notes_core::storage;
 
-use app_config::{AppPaths, ResolveOptions};
-use config::NOTES_XDG_ENV_PREFIX;
 pub use config::{Config, DEFAULT_EXCLUDED_FOLDERS, EmbeddingConfig, EmbeddingProviderKind, SearchConfig};
 use embeddings::EmbeddingManager;
 use graph::GraphIndex;
-use index::{IndexHandle, IndexMeta, IndexStore, vault_index_dir};
+use index::{
+    IndexHandle, IndexStatus, IndexStore, IndexWorker, IndexWorkerConfig, IndexWorkerHandle,
+    build_expected_index_meta, vault_index_dir,
+};
 use storage::FileStorage;
 use watcher::VaultWatcher;
 
@@ -223,53 +226,63 @@ pub struct SharedState {
     graph: Arc<RwLock<GraphIndex>>,
     embeddings: Arc<EmbeddingManager>,
     index: IndexHandle,
+    index_worker: IndexWorkerHandle,
     storage: Arc<FileStorage>,
     /// File watcher handle - kept alive for the lifetime of the shared state.
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "kept alive to retain the active notify file watcher")]
     watcher: Option<Arc<VaultWatcher>>,
 }
 
-fn open_vault_index_store(
-    config: &Config,
+/// Resolve the default per-vault SQLite index directory under XDG state (or
+/// `<NOTES_CONFIG_DIR>/state`), falling back inside `.obsidian/index-v2` if
+/// XDG resolution fails.
+pub fn resolve_default_vault_index_dir(vault_path: &Path) -> PathBuf {
+    match config::resolve_state_dir() {
+        Ok(state_dir) => vault_index_dir(&state_dir, vault_path),
+        Err(_) => vault_path.join(".obsidian").join("index-v2"),
+    }
+}
+
+fn open_vault_index_store_in(
+    index_dir: &Path,
+    vault_path: &Path,
     embeddings: &EmbeddingManager,
 ) -> Result<IndexStore, index::IndexError> {
-    let index_dir = match AppPaths::resolve_with(
-        "notes",
-        &ResolveOptions::new().env_prefix(NOTES_XDG_ENV_PREFIX),
-    ) {
-        Ok(paths) => vault_index_dir(paths.state_dir(), &config.vault_path),
-        Err(_) => config.vault_path.join(".obsidian").join("index-v2"),
-    };
-    let canonical_vault = std::fs::canonicalize(&config.vault_path)
-        .unwrap_or_else(|_| config.vault_path.clone())
-        .to_string_lossy()
-        .to_string();
-    let provider = embeddings.provider();
-    let dim = provider.dim().max(1);
-    let fingerprint = provider.model_fingerprint().unwrap_or_else(|| {
-        format!(
-            "{}:{}:max_tokens={}:dim={}",
-            provider.provider_id(),
-            provider.model_id(),
-            provider.max_tokens(),
-            dim
-        )
-    });
-    let meta = IndexMeta::v2(
-        canonical_vault,
-        provider.provider_id(),
-        provider.model_id(),
-        fingerprint,
-        dim,
-        1,
-        1,
-    );
-    IndexStore::open(&index_dir, &meta)
+    let meta = build_expected_index_meta(vault_path, embeddings);
+    IndexStore::open(index_dir, &meta)
 }
 
 impl SharedState {
     /// Initialize shared state (async, call once before starting HTTP server).
     pub async fn new(config: Config) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::new_with_cancel(config, CancellationToken::new()).await
+    }
+
+    /// Initialize shared state with a caller-owned [`CancellationToken`] for
+    /// coordinated shutdown (used by `NotesSync.app`'s `DaemonHost`).
+    pub async fn new_with_cancel(
+        config: Config,
+        cancel: CancellationToken,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let index_dir = resolve_default_vault_index_dir(&config.vault_path);
+        Self::new_with_index_dir_and_cancel(config, index_dir, cancel).await
+    }
+
+    /// Initialize shared state with an explicit SQLite `index_dir` (hermetic
+    /// constructor for tests so `cargo test` never writes into host XDG state).
+    pub async fn new_with_index_dir(
+        config: Config,
+        index_dir: PathBuf,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::new_with_index_dir_and_cancel(config, index_dir, CancellationToken::new()).await
+    }
+
+    /// Initialize shared state with an explicit `index_dir` and [`CancellationToken`].
+    pub async fn new_with_index_dir_and_cancel(
+        config: Config,
+        index_dir: PathBuf,
+        cancel: CancellationToken,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         // Initialize graph index by scanning the vault
         let mut graph = GraphIndex::new();
         graph.initialize(&config.vault_path).await?;
@@ -285,77 +298,88 @@ impl SharedState {
 
         // Open per-vault SQLite v2 index store (`0700`/`0600`) off the async
         // worker thread (`flock` + WAL DDL).
-        let config_for_open = config.clone();
+        let vault_for_open = config.vault_path.clone();
         let embeddings_for_open = Arc::clone(&embeddings);
         let opened_store = tokio::task::spawn_blocking(move || {
-            open_vault_index_store(&config_for_open, &embeddings_for_open)
+            open_vault_index_store_in(&index_dir, &vault_for_open, &embeddings_for_open)
         })
         .await??;
         let index = IndexHandle::new(opened_store);
 
-        // Claim the single-flight indexing lock BEFORE spawning so any
-        // concurrent `search`/`recommend` call arriving right after startup
-        // sees indexing is in progress and never launches a duplicate pass.
-        let indexing_guard = index.lock_indexing().await;
-        {
-            let graph_clone = graph.clone();
-            let embeddings_clone = embeddings.clone();
-            let index_clone = index.clone();
-            let vault_path = config.vault_path.clone();
-
-            tokio::spawn(async move {
-                // Collect paths first, then drop lock before doing I/O
-                let paths: Vec<String> = {
-                    let graph_read = graph_clone.read().await;
-                    graph_read.all_paths().cloned().collect()
-                };
-
-                if !paths.is_empty() {
-                    tracing::info!(
-                        "Preloading v2 section index for {} notes in background...",
-                        paths.len()
-                    );
-                    tools::search::index_vault_into_store_with_guard(
-                        &vault_path,
-                        &paths,
-                        &index_clone,
-                        &embeddings_clone,
-                        indexing_guard,
-                    )
-                    .await;
-                    tracing::info!("v2 section index preload complete");
-                }
-            });
-        }
+        // Claim the single-flight indexing lock BEFORE spawning `IndexWorker` so
+        // any concurrent `search`/`recommend` arriving right after startup never
+        // launches a duplicate initial pass.
+        let startup_guard = index.lock_indexing().await;
+        let worker_config = IndexWorkerConfig {
+            embed_batch_size: config.embeddings.batch_size.max(1),
+            ..IndexWorkerConfig::default()
+        };
+        let index_worker = IndexWorker::spawn(
+            config.vault_path.clone(),
+            index.clone(),
+            Arc::clone(&embeddings),
+            worker_config,
+            cancel,
+            startup_guard,
+        );
 
         // Create storage backend
         let storage = Arc::new(FileStorage::new(config.vault_path.clone()));
 
-        // Start file watcher to keep graph index and embeddings up to date
-        let watcher =
-            match VaultWatcher::start(config.vault_path.clone(), graph.clone(), embeddings.clone())
-            {
-                Ok(w) => {
-                    tracing::info!("File watcher started successfully");
-                    Some(Arc::new(w))
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "Failed to start file watcher: {}. Graph index will not auto-update.",
-                        e
-                    );
-                    None
-                }
-            };
+        // Start file watcher to keep graph index and background search index up to date
+        let watcher = match VaultWatcher::start(
+            config.vault_path.clone(),
+            graph.clone(),
+            index_worker.clone(),
+        ) {
+            Ok(w) => {
+                tracing::info!("File watcher started successfully");
+                Some(Arc::new(w))
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "Failed to start file watcher: {}. Graph index will not auto-update.",
+                    e
+                );
+                None
+            }
+        };
 
         Ok(Self {
             config: Arc::new(config),
             graph,
             embeddings,
             index,
+            index_worker,
             storage,
             watcher,
         })
+    }
+
+    /// Access the underlying [`IndexHandle`].
+    pub fn index_handle(&self) -> &IndexHandle {
+        &self.index
+    }
+
+    /// Access the background [`IndexWorkerHandle`].
+    pub fn index_worker(&self) -> &IndexWorkerHandle {
+        &self.index_worker
+    }
+
+    /// Subscribe to live [`IndexStatus`] updates from the background worker.
+    pub fn index_status_rx(&self) -> tokio::sync::watch::Receiver<IndexStatus> {
+        self.index_worker.status_rx()
+    }
+
+    /// Read the current [`IndexStatus`] snapshot.
+    pub fn index_status(&self) -> IndexStatus {
+        self.index_worker.status()
+    }
+
+    /// Gracefully shut down the background [`IndexWorker`], finishing any active
+    /// SQLite batch commit and checkpointing WAL.
+    pub async fn shutdown(&self) {
+        self.index_worker.shutdown().await;
     }
 }
 
@@ -372,6 +396,16 @@ impl MemoryServer {
     /// Create a new server for stdio transport (single client).
     pub async fn new(config: Config) -> Result<Self, Box<dyn std::error::Error>> {
         let shared = SharedState::new(config).await?;
+        Ok(Self::from_shared(shared))
+    }
+
+    /// Create a new server backed by an explicit SQLite `index_dir` (hermetic
+    /// constructor for tests).
+    pub async fn new_with_index_dir(
+        config: Config,
+        index_dir: PathBuf,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let shared = SharedState::new_with_index_dir(config, index_dir).await?;
         Ok(Self::from_shared(shared))
     }
 
@@ -400,8 +434,42 @@ impl MemoryServer {
         &self.shared.index
     }
 
+    fn index_worker(&self) -> &IndexWorkerHandle {
+        &self.shared.index_worker
+    }
+
     fn storage(&self) -> &FileStorage {
         &self.shared.storage
+    }
+
+    /// Synchronously update `GraphIndex` (including two-tier `GraphSnapshot`)
+    /// from disk after a mutating tool succeeds, then push an immediate upsert
+    /// hint to [`IndexWorkerHandle`] so the edit becomes searchable in `<1s`.
+    async fn sync_graph_and_enqueue_upsert(&self, rel_path: &str) {
+        let normalized = tools::common::normalize_vault_path(rel_path);
+        if normalized.is_empty() {
+            return;
+        }
+        let full_path = self.config().vault_path.join(&normalized);
+        match tokio::fs::read_to_string(&full_path).await {
+            Ok(content) => {
+                let note_name = Path::new(&normalized)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let mut graph = self.graph().write().await;
+                graph.update_note_content(&note_name, PathBuf::from(&normalized), &content);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %normalized,
+                    error = %err,
+                    "Failed to read note for synchronous GraphIndex update"
+                );
+            }
+        }
+        self.index_worker().enqueue_upsert(normalized);
     }
 
     #[tool(
@@ -428,15 +496,21 @@ impl MemoryServer {
         &self,
         params: Parameters<UpdateFrontmatterParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let graph = self.graph().read().await;
-        tools::update_frontmatter::execute(
-            self.storage(),
-            &graph,
-            &params.0.note,
-            params.0.updates,
-            &params.0.content_hash,
-        )
-        .await
+        let result = {
+            let graph = self.graph().read().await;
+            tools::update_frontmatter::execute(
+                self.storage(),
+                &graph,
+                &params.0.note,
+                params.0.updates,
+                &params.0.content_hash,
+            )
+            .await
+        }?;
+        if let Some(rel_path) = extract_json_path(&result) {
+            self.sync_graph_and_enqueue_upsert(&rel_path).await;
+        }
+        Ok(result)
     }
 
     #[tool(
@@ -519,17 +593,23 @@ impl MemoryServer {
         &self,
         params: Parameters<WriteNoteParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let graph = self.graph().read().await;
-        tools::write_note::execute_scoped(
-            &self.config().vault_path,
-            self.storage(),
-            &graph,
-            &params.0.note,
-            &params.0.content,
-            params.0.content_hash.as_deref(),
-            params.0.section.as_deref(),
-        )
-        .await
+        let result = {
+            let graph = self.graph().read().await;
+            tools::write_note::execute_scoped(
+                &self.config().vault_path,
+                self.storage(),
+                &graph,
+                &params.0.note,
+                &params.0.content,
+                params.0.content_hash.as_deref(),
+                params.0.section.as_deref(),
+            )
+            .await
+        }?;
+        if let Some(rel_path) = extract_json_path(&result) {
+            self.sync_graph_and_enqueue_upsert(&rel_path).await;
+        }
+        Ok(result)
     }
 
     #[tool(
@@ -548,18 +628,26 @@ impl MemoryServer {
                 new_text: e.new_text,
             })
             .collect();
+        let dry_run = params.0.dry_run;
 
-        let graph = self.graph().read().await;
-        tools::replace_in_note::execute(
-            &self.config().vault_path,
-            self.storage(),
-            &graph,
-            &params.0.note,
-            edits,
-            params.0.section.as_deref(),
-            params.0.dry_run,
-        )
-        .await
+        let result = {
+            let graph = self.graph().read().await;
+            tools::replace_in_note::execute(
+                &self.config().vault_path,
+                self.storage(),
+                &graph,
+                &params.0.note,
+                edits,
+                params.0.section.as_deref(),
+                dry_run,
+            )
+            .await
+        }?;
+        // Dry runs preview edits without writing to disk: skip graph and index updates.
+        if !dry_run && let Some(rel_path) = extract_json_path(&result) {
+            self.sync_graph_and_enqueue_upsert(&rel_path).await;
+        }
+        Ok(result)
     }
 
     #[tool(
@@ -569,13 +657,15 @@ impl MemoryServer {
         &self,
         params: Parameters<DeleteNoteParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        tools::delete_note::execute(
+        let (result, deleted_path) = tools::delete_note::execute_with_path(
             &self.config().vault_path,
             self.storage(),
             self.graph(),
             &params.0.note,
         )
-        .await
+        .await?;
+        self.index_worker().enqueue_delete(deleted_path);
+        Ok(result)
     }
 
     #[tool(
@@ -595,15 +685,28 @@ impl MemoryServer {
         &self,
         params: Parameters<MoveNoteParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        tools::move_note::execute(
+        let (result, outcome) = tools::move_note::execute_with_outcome(
             &self.config().vault_path,
             self.storage(),
             self.graph(),
             &params.0.from,
             &params.0.to,
         )
-        .await
+        .await?;
+        self.index_worker().enqueue_delete(outcome.from_path);
+        self.index_worker().enqueue_upsert(outcome.to_path);
+        for rewritten in outcome.rewritten_paths {
+            self.index_worker().enqueue_upsert(rewritten);
+        }
+        Ok(result)
     }
+}
+
+/// Extract the vault-relative `"path"` field from a JSON tool response payload.
+fn extract_json_path(result: &CallToolResult) -> Option<String> {
+    let text = result.content.first()?.raw.as_text()?.text.as_str();
+    let json: serde_json::Value = serde_json::from_str(text).ok()?;
+    json.get("path")?.as_str().map(String::from)
 }
 
 #[tool_handler]
@@ -633,13 +736,16 @@ impl rmcp::ServerHandler for MemoryServer {
 pub async fn run_stdio_server(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("Vault path: {}", config.vault_path.display());
     let server = MemoryServer::new(config).await?;
+    let shared = server.shared.clone();
 
     let service = server.serve(stdio()).await.inspect_err(|e| {
         tracing::error!("Error starting server: {}", e);
     })?;
 
     tracing::info!("Obsidian Memory MCP server started (stdio)");
-    service.waiting().await?;
+    let wait_res = service.waiting().await;
+    shared.shutdown().await;
+    wait_res?;
 
     Ok(())
 }
@@ -652,8 +758,8 @@ pub fn health_router() -> axum::Router {
 /// Run the server with HTTP transport, shutting down on SIGINT/SIGTERM.
 ///
 /// Used by the `notes` CLI. Embedders that own their own lifecycle (the
-/// NotesSync desktop app) should call [`serve_http`] with their own shutdown
-/// future instead, so no process-wide signal handler is installed.
+/// NotesSync desktop app) should call [`serve_http_with_state`] with their own
+/// [`CancellationToken`] instead, so no process-wide signal handler is installed.
 pub async fn run_http_server(
     config: Config,
     listen: &str,
@@ -669,11 +775,35 @@ pub async fn serve_http(
 ) -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("Vault path: {}", config.vault_path.display());
 
-    let shared = Arc::new(SharedState::new(config).await?);
+    let cancel = CancellationToken::new();
+    let shared = SharedState::new_with_cancel(config, cancel.clone()).await?;
+    let cancel_trigger = cancel.clone();
+    tokio::spawn(async move {
+        shutdown.await;
+        cancel_trigger.cancel();
+    });
+
+    serve_http_with_state(shared, listen, cancel).await
+}
+
+/// Run the MCP HTTP server (`/mcp` + `/health`) over a pre-initialized
+/// [`SharedState`] until `cancel` triggers, then cleanly shut down the
+/// background [`IndexWorker`] and flush SQLite WAL before returning.
+///
+/// Embedders (such as `NotesSync.app`'s `DaemonHost`) create `SharedState` via
+/// [`SharedState::new_with_cancel`] to retain live access to
+/// [`SharedState::index_worker`] / [`SharedState::index_status_rx`] for `:8082/status`
+/// and `POST /index/rebuild`.
+pub async fn serve_http_with_state(
+    shared: SharedState,
+    listen: &str,
+    cancel: CancellationToken,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let shared_arc = Arc::new(shared);
 
     let service = StreamableHttpService::new(
         {
-            let shared = shared.clone();
+            let shared = shared_arc.clone();
             move || Ok(MemoryServer::from_shared((*shared).clone()))
         },
         LocalSessionManager::default().into(),
@@ -704,10 +834,15 @@ pub async fn serve_http(
         addr
     );
 
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown)
-        .await?;
+    let shutdown_token = cancel.clone();
+    let serve_res = axum::serve(listener, router)
+        .with_graceful_shutdown(async move { shutdown_token.cancelled().await })
+        .await;
 
+    // Ensure background IndexWorker finishes any active batch and flushes WAL.
+    shared_arc.shutdown().await;
+
+    serve_res?;
     Ok(())
 }
 
@@ -733,22 +868,27 @@ mod tests {
     fn test_server(vault_path: &std::path::Path) -> super::MemoryServer {
         let embeddings = std::sync::Arc::new(super::EmbeddingManager::disabled(vault_path));
         let index_dir = vault_path.join(".obsidian").join("test-index-v2");
-        let meta = super::IndexMeta::v2(
-            vault_path.to_string_lossy(),
-            "test",
-            "test-v1",
-            "test-fp",
-            4,
-            1,
-            1,
-        );
+        let meta = super::build_expected_index_meta(vault_path, &embeddings);
         let store = super::IndexStore::open(&index_dir, &meta)
             .expect("test IndexStore should open in temp vault");
+        let index = super::IndexHandle::new(store);
+        let startup_guard = index
+            .try_lock_indexing()
+            .expect("fresh IndexHandle lock must be available");
+        let index_worker = super::IndexWorker::spawn(
+            vault_path.to_path_buf(),
+            index.clone(),
+            std::sync::Arc::clone(&embeddings),
+            super::IndexWorkerConfig::default(),
+            tokio_util::sync::CancellationToken::new(),
+            startup_guard,
+        );
         let shared = super::SharedState {
             config: std::sync::Arc::new(super::Config::new(&vault_path.to_string_lossy())),
             graph: std::sync::Arc::new(tokio::sync::RwLock::new(super::GraphIndex::new())),
             embeddings,
-            index: super::IndexHandle::new(store),
+            index,
+            index_worker,
             storage: std::sync::Arc::new(super::FileStorage::new(vault_path.to_path_buf())),
             watcher: None,
         };
@@ -1188,7 +1328,9 @@ mod tests {
             search: super::SearchConfig::default(),
         };
 
-        let server = super::MemoryServer::new(config).await.unwrap();
+        let server = super::MemoryServer::new_with_index_dir(config, dir.path().join("index"))
+            .await
+            .unwrap();
         server.index().wait_for_indexing().await;
 
         let search_res = server
@@ -1237,5 +1379,249 @@ mod tests {
             rec_results.iter().any(|r| r["path"] == "plans/beta.md"),
             "linked target note should be recommended by MemoryServer::recommend"
         );
+
+        server.shared.shutdown().await;
+    }
+
+    /// Deliverable 4 & Verification #2: All 5 mutating tools (`write_note`,
+    /// `replace_in_note` dry_run true vs false, `update_frontmatter`,
+    /// `move_note`, `delete_note`) keep `GraphIndex` synchronously fresh and
+    /// push hints to `IndexWorker` so search reflects changes in `<1s`.
+    #[tokio::test]
+    async fn test_five_mutating_tools_keep_graph_and_search_fresh_and_dry_run_noop() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        tokio::fs::create_dir_all(vault.join("plans")).await.unwrap();
+        tokio::fs::write(
+            vault.join("plans/target.md"),
+            "# Target\n\nStable reference target note.\n",
+        )
+        .await
+        .unwrap();
+
+        let config = super::Config {
+            vault_path: vault.clone(),
+            vault_name: "test-vault".to_string(),
+            embeddings: super::EmbeddingConfig {
+                provider: super::EmbeddingProviderKind::Disabled,
+                ..super::EmbeddingConfig::default()
+            },
+            search: super::SearchConfig::default(),
+        };
+
+        let server = super::MemoryServer::new_with_index_dir(config, dir.path().join("index"))
+            .await
+            .unwrap();
+        server.index().wait_for_indexing().await;
+
+        let search_paths = |server: super::MemoryServer, q: String| async move {
+            let res = server
+                .search(rmcp::handler::server::wrapper::Parameters(super::SearchParams {
+                    query: q,
+                    limit: Some(10),
+                    include_folders: Vec::new(),
+                    path_prefix: None,
+                    debug: false,
+                }))
+                .await
+                .unwrap();
+            res.structured_content
+                .as_ref()
+                .unwrap()["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|r| r["path"].as_str().map(String::from))
+                .collect::<Vec<_>>()
+        };
+
+        // Helper to poll search within <1s budget (500ms coalescing debounce + SQLite write).
+        let wait_search_contains =
+            |server: super::MemoryServer, query: &'static str, expected_path: &'static str| async move {
+                let start = std::time::Instant::now();
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(950);
+                while tokio::time::Instant::now() < deadline {
+                    let paths = search_paths(server.clone(), query.to_string()).await;
+                    if paths.iter().any(|p| p == expected_path) {
+                        return start.elapsed();
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                }
+                panic!(
+                    "expected `{expected_path}` for query `{query}` within <1s (elapsed {:?})",
+                    start.elapsed()
+                );
+            };
+
+        // 1. `write_note`: creates a new note linking to [[target]].
+        let write_res = server
+            .write_note(rmcp::handler::server::wrapper::Parameters(super::WriteNoteParams {
+                note: "plans/live".to_string(),
+                content: "# Live Note\n\nInitial alpha_zephyr_token linking to [[target]].\n"
+                    .to_string(),
+                content_hash: None,
+                section: None,
+            }))
+            .await
+            .unwrap();
+        let write_json: serde_json::Value =
+            serde_json::from_str(&write_res.content[0].raw.as_text().unwrap().text).unwrap();
+        // Synchronous GraphIndex update must be visible immediately!
+        {
+            let g = server.graph().read().await;
+            assert!(
+                g.get_forward_links("plans/live.md")
+                    .is_some_and(|links| links.contains("target")),
+                "write_note must update GraphIndex synchronously"
+            );
+        }
+        let elapsed = wait_search_contains(server.clone(), "alpha_zephyr_token", "plans/live.md").await;
+        assert!(elapsed < std::time::Duration::from_secs(1));
+
+        // 2a. `replace_in_note` with `dry_run: true` MUST be a no-op on disk, graph, and index!
+        let status_before_dry_run = server.index_worker().status();
+        let _ = server
+            .replace_in_note(rmcp::handler::server::wrapper::Parameters(
+                super::ReplaceInNoteParams {
+                    note: "plans/live".to_string(),
+                    edits: vec![super::ReplaceOperation {
+                        old_text: "alpha_zephyr_token".to_string(),
+                        new_text: "dry_run_phantom_token [[phantom_link]]".to_string(),
+                    }],
+                    dry_run: true,
+                    section: None,
+                },
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            server.index_worker().status().pending_jobs,
+            status_before_dry_run.pending_jobs,
+            "replace_in_note(dry_run: true) must NOT enqueue an index job"
+        );
+        {
+            let g = server.graph().read().await;
+            assert!(
+                !g.get_forward_links("plans/live.md")
+                    .unwrap()
+                    .contains("phantom_link"),
+                "replace_in_note(dry_run: true) must NOT mutate GraphIndex"
+            );
+        }
+        assert!(
+            search_paths(server.clone(), "dry_run_phantom_token".to_string())
+                .await
+                .is_empty()
+        );
+
+        // 2b. `replace_in_note` with `dry_run: false` updates graph synchronously + index in <1s.
+        let replace_res = server
+            .replace_in_note(rmcp::handler::server::wrapper::Parameters(
+                super::ReplaceInNoteParams {
+                    note: "plans/live".to_string(),
+                    edits: vec![super::ReplaceOperation {
+                        old_text: "alpha_zephyr_token linking to [[target]]".to_string(),
+                        new_text: "beta_quasar_token linking to [[target]] and [[second_link]]"
+                            .to_string(),
+                    }],
+                    dry_run: false,
+                    section: None,
+                },
+            ))
+            .await
+            .unwrap();
+        let replace_json: serde_json::Value =
+            serde_json::from_str(&replace_res.content[0].raw.as_text().unwrap().text).unwrap();
+        {
+            let g = server.graph().read().await;
+            assert!(
+                g.get_forward_links("plans/live.md")
+                    .is_some_and(|links| links.contains("second_link")),
+                "replace_in_note(dry_run: false) must update GraphIndex synchronously"
+            );
+        }
+        let elapsed = wait_search_contains(server.clone(), "beta_quasar_token", "plans/live.md").await;
+        assert!(elapsed < std::time::Duration::from_secs(1));
+
+        // 3. `update_frontmatter` updates frontmatter title/tags -> searchable via FTS5 in <1s.
+        let current_hash = replace_json["content_hash"]
+            .as_str()
+            .unwrap_or_else(|| write_json["content_hash"].as_str().unwrap())
+            .to_string();
+        let mut updates = std::collections::HashMap::new();
+        updates.insert(
+            "tags".to_string(),
+            serde_json::json!(["gamma_frontmatter_tag"]),
+        );
+        let _ = server
+            .update_frontmatter(rmcp::handler::server::wrapper::Parameters(
+                super::UpdateFrontmatterParams {
+                    note: "plans/live".to_string(),
+                    updates,
+                    content_hash: current_hash,
+                },
+            ))
+            .await
+            .unwrap();
+        let elapsed =
+            wait_search_contains(server.clone(), "gamma_frontmatter_tag", "plans/live.md").await;
+        assert!(elapsed < std::time::Duration::from_secs(1));
+
+        // 4. `move_note` removes old path + indexes new path in <1s and updates graph synchronously.
+        let _ = server
+            .move_note(rmcp::handler::server::wrapper::Parameters(
+                super::MoveNoteParams {
+                    from: "plans/live".to_string(),
+                    to: "plans/renamed".to_string(),
+                },
+            ))
+            .await
+            .unwrap();
+        {
+            let g = server.graph().read().await;
+            assert!(g.get_forward_links("plans/live.md").is_none());
+            assert!(g.get_forward_links("plans/renamed.md").is_some());
+        }
+        let elapsed =
+            wait_search_contains(server.clone(), "beta_quasar_token", "plans/renamed.md").await;
+        assert!(elapsed < std::time::Duration::from_secs(1));
+        assert!(
+            !search_paths(server.clone(), "beta_quasar_token".to_string())
+                .await
+                .contains(&"plans/live.md".to_string()),
+            "old path must be deleted from search index after move_note"
+        );
+
+        // 5. `delete_note` removes from GraphIndex synchronously and from search index in <1s.
+        let _ = server
+            .delete_note(rmcp::handler::server::wrapper::Parameters(
+                super::DeleteNoteParams {
+                    note: "plans/renamed".to_string(),
+                },
+            ))
+            .await
+            .unwrap();
+        {
+            let g = server.graph().read().await;
+            assert!(
+                g.get_forward_links("plans/renamed.md").is_none(),
+                "delete_note must remove note from GraphIndex synchronously"
+            );
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(950);
+        let mut gone = false;
+        while tokio::time::Instant::now() < deadline {
+            if search_paths(server.clone(), "beta_quasar_token".to_string())
+                .await
+                .is_empty()
+            {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+        assert!(gone, "delete_note must remove note from search index within <1s");
+
+        server.shared.shutdown().await;
     }
 }

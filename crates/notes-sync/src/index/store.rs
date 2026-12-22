@@ -279,6 +279,16 @@ pub struct FtsChunkHit {
     pub matched_terms: Vec<String>,
 }
 
+/// Lightweight metadata & row counts read directly from an on-disk SQLite index
+/// directory without creating or mutating any generation files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalIndexStats {
+    pub meta: IndexMeta,
+    pub db_path: PathBuf,
+    pub indexed_notes: usize,
+    pub indexed_chunks: usize,
+}
+
 /// Handle to a background staging generation DB prior to atomic pointer flip.
 pub struct StagingGeneration {
     generation: u64,
@@ -296,6 +306,11 @@ impl StagingGeneration {
     /// Path to the staging SQLite file on disk.
     pub fn db_path(&self) -> &Path {
         &self.db_path
+    }
+
+    /// Metadata recorded in this staging generation.
+    pub fn meta(&self) -> &IndexMeta {
+        &self.meta
     }
 
     /// Upsert a note into the staging generation prior to [`IndexStore::commit_generation`].
@@ -1059,6 +1074,76 @@ impl IndexStore {
         let _lock = IndexFileLock::acquire_exclusive(&self.index_dir)?;
         cleanup_stale_generations_locked(&self.index_dir, self.meta.generation, grace)
     }
+
+    /// Return `(indexed_notes, indexed_chunks)` counts from the active generation DB.
+    pub fn count_notes_and_chunks(&self) -> Result<(usize, usize), IndexError> {
+        count_notes_and_chunks_in_conn(&self.conn)
+    }
+
+    /// Checkpoint the active SQLite WAL so pending frames are flushed cleanly to
+    /// the main database file (called during graceful shutdown).
+    pub fn checkpoint_wal(&self) -> Result<(), IndexError> {
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|source| IndexError::Sqlite {
+                context: "checkpoint WAL on shutdown",
+                source,
+            })?;
+        Ok(())
+    }
+
+    /// Inspect an on-disk index directory without creating directories, acquiring
+    /// write locks, or bumping generations. Returns `Ok(None)` when no active
+    /// generation exists yet.
+    pub fn inspect(index_dir: &Path) -> Result<Option<LocalIndexStats>, IndexError> {
+        if !index_dir.is_dir() {
+            return Ok(None);
+        }
+        let Some((_, filename)) = read_current_pointer(index_dir)? else {
+            return Ok(None);
+        };
+        let db_path = index_dir.join(&filename);
+        if !db_path.is_file() {
+            return Ok(None);
+        }
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&db_path, flags).map_err(|source| {
+            IndexError::Sqlite {
+                context: "open SQLite index read-only for inspection",
+                source,
+            }
+        })?;
+        let _ = conn.busy_timeout(Duration::from_millis(u64::from(
+            DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
+        )));
+        let Some(meta) = read_meta(&conn)? else {
+            return Ok(None);
+        };
+        let (indexed_notes, indexed_chunks) = count_notes_and_chunks_in_conn(&conn)?;
+        Ok(Some(LocalIndexStats {
+            meta,
+            db_path,
+            indexed_notes,
+            indexed_chunks,
+        }))
+    }
+}
+
+fn count_notes_and_chunks_in_conn(conn: &Connection) -> Result<(usize, usize), IndexError> {
+    let notes_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM notes", [], |row| row.get(0))
+        .map_err(|source| IndexError::Sqlite {
+            context: "count notes",
+            source,
+        })?;
+    let chunks_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM chunks", [], |row| row.get(0))
+        .map_err(|source| IndexError::Sqlite {
+            context: "count chunks",
+            source,
+        })?;
+    Ok((notes_count.max(0) as usize, chunks_count.max(0) as usize))
 }
 
 /// Compute the 12-char lowercase hex SHA-256 content hash matching Autonomy's

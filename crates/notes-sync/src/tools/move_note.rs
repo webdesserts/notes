@@ -9,13 +9,28 @@ use tokio::sync::RwLock;
 use super::common::resolve_note_uri;
 use crate::graph::GraphIndex;
 use crate::storage::{Storage, StorageError};
-use notes_core::wiki_links::extract_linked_notes;
+
+/// Affected vault-relative paths reported by [`execute_with_outcome`] so the
+/// caller can push exact `Delete` / `Upsert` hints to `IndexWorkerHandle`.
+#[derive(Debug, Clone)]
+pub struct MoveOutcome {
+    pub from_path: String,
+    pub to_path: String,
+    pub rewritten_paths: Vec<String>,
+}
 
 /// Execute the MoveNote tool.
 ///
 /// Moves or renames a note and updates all notes that link to it.
 /// The `from` parameter uses graph-aware resolution so plain names find notes
 /// in subdirectories. The `to` parameter is a literal destination path.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "convenience wrapper used by unit tests; MemoryServer calls execute_with_outcome"
+    )
+)]
 pub async fn execute<S: Storage>(
     vault_path: &Path,
     storage: &S,
@@ -23,6 +38,18 @@ pub async fn execute<S: Storage>(
     from: &str,
     to: &str,
 ) -> Result<CallToolResult, ErrorData> {
+    let (result, _outcome) = execute_with_outcome(vault_path, storage, graph, from, to).await?;
+    Ok(result)
+}
+
+/// Execute the MoveNote tool and return `(CallToolResult, MoveOutcome)`.
+pub async fn execute_with_outcome<S: Storage>(
+    vault_path: &Path,
+    storage: &S,
+    graph: &RwLock<GraphIndex>,
+    from: &str,
+    to: &str,
+) -> Result<(CallToolResult, MoveOutcome), ErrorData> {
     // Resolve source through graph (handles plain names in subdirectories)
     let (from_uri, from_exists) = {
         let graph_read = graph.read().await;
@@ -127,33 +154,31 @@ pub async fn execute<S: Storage>(
 
     // Reflect the move in the graph right away instead of waiting for the
     // watcher: the moved note under its new path, and the rewritten notes'
-    // new forward links.
+    // updated sections and forward links.
+    let to_path = ensure_markdown_extension(to_uri);
     {
-        let read_links: Option<HashSet<String>> = storage
+        let read_content: Option<String> = storage
             .read(to_uri)
             .await
             .ok()
-            .map(|(content, _)| extract_linked_notes(&content).into_iter().collect());
+            .map(|(content, _)| content);
         let mut g = graph.write().await;
-        let moved_links = read_links
-            .or_else(|| g.get_forward_links(&from_path).cloned())
+        let fallback_links: HashSet<String> = g
+            .get_forward_links(&from_path)
+            .cloned()
             .unwrap_or_default();
         g.remove_note(&from_name, Path::new(&from_path));
-        g.update_note(
-            &to_normalized.name,
-            PathBuf::from(ensure_markdown_extension(to_uri)),
-            moved_links,
-        );
+        if let Some(content) = read_content {
+            g.update_note_content(&to_normalized.name, PathBuf::from(&to_path), &content);
+        } else {
+            g.update_note(&to_normalized.name, PathBuf::from(&to_path), fallback_links);
+        }
         for (path, content) in &rewritten {
             let name = Path::new(path)
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_default();
-            g.update_note(
-                &name,
-                PathBuf::from(path),
-                extract_linked_notes(content).into_iter().collect(),
-            );
+            g.update_note_content(&name, PathBuf::from(path), content);
         }
     }
 
@@ -180,7 +205,13 @@ pub async fn execute<S: Storage>(
         from_name, to_normalized.name, from_uri, to_uri, to_file, backlinks_summary
     );
 
-    Ok(CallToolResult::success(vec![Content::text(text)]))
+    let outcome = MoveOutcome {
+        from_path,
+        to_path,
+        rewritten_paths: rewritten.into_iter().map(|(path, _)| path).collect(),
+    };
+
+    Ok((CallToolResult::success(vec![Content::text(text)]), outcome))
 }
 
 /// Rewrite wiki-links that point at a moved note.
@@ -217,6 +248,7 @@ fn rewrite_wiki_links(
 mod tests {
     use super::*;
     use crate::storage::FileStorage;
+    use notes_core::wiki_links::extract_linked_notes;
     use std::collections::HashSet;
     use std::path::PathBuf;
     use std::sync::Arc;
