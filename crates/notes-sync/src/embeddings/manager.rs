@@ -389,7 +389,9 @@ mod tests {
         let onnx_dir = vault.path().join("onnx-weights");
         std::fs::create_dir_all(onnx_dir.join("onnx")).unwrap();
         std::fs::write(onnx_dir.join("onnx/model_quantized.onnx"), b"stub").unwrap();
+        std::fs::write(onnx_dir.join("onnx/model_quantized.onnx_data"), b"weights").unwrap();
         std::fs::write(onnx_dir.join("tokenizer.json"), b"{}").unwrap();
+        std::fs::write(onnx_dir.join("config.json"), b"{}").unwrap();
         let onnx_present_cfg = EmbeddingConfig {
             provider: EmbeddingProviderKind::LocalOnnx,
             model_path: Some(onnx_dir),

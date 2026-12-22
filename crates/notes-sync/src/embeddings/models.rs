@@ -44,7 +44,12 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[ModelSpec {
     description: "BGE-small-en-v1.5 Q8 ONNX (384-dim, 512-tok, CLS pooling)",
     dim: DEFAULT_ONNX_DIM,
     max_tokens: DEFAULT_ONNX_MAX_TOKENS,
-    files: &["onnx/model_quantized.onnx", "tokenizer.json", "config.json"],
+    files: &[
+        "onnx/model_quantized.onnx",
+        "onnx/model_quantized.onnx_data",
+        "tokenizer.json",
+        "config.json",
+    ],
 }];
 
 /// Typed errors for local model storage and CLI management.
@@ -240,13 +245,18 @@ pub fn resolve_model_location(
     resolve_model_dir_in(&root, model_id)
 }
 
+fn is_non_empty_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+}
+
 /// Locate the ONNX model file, `tokenizer.json`, and optional `config.json`
 /// inside a model directory (or from an explicit `.onnx` file path).
 ///
 /// Checks both `<dir>/onnx/model_quantized.onnx` and `<dir>/model_quantized.onnx`
-/// (as well as unquantized `onnx/model.onnx` / `model.onnx` fallbacks).
+/// (as well as unquantized `onnx/model.onnx` / `model.onnx` fallbacks),
+/// requiring non-empty regular files.
 pub fn find_onnx_model_files(path: &Path) -> Option<ResolvedOnnxFiles> {
-    if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("onnx") {
+    if is_non_empty_file(path) && path.extension().and_then(|e| e.to_str()) == Some("onnx") {
         let parent = path.parent()?;
         let model_dir = if parent.file_name().and_then(|n| n.to_str()) == Some("onnx") {
             parent.parent().unwrap_or(parent)
@@ -258,10 +268,10 @@ pub fn find_onnx_model_files(path: &Path) -> Option<ResolvedOnnxFiles> {
             parent.join("tokenizer.json"),
         ]
         .into_iter()
-        .find(|p| p.is_file())?;
+        .find(|p| is_non_empty_file(p))?;
         let config_path = [model_dir.join("config.json"), parent.join("config.json")]
             .into_iter()
-            .find(|p| p.is_file());
+            .find(|p| is_non_empty_file(p));
         return Some(ResolvedOnnxFiles {
             model_dir: model_dir.to_path_buf(),
             model_path: path.to_path_buf(),
@@ -281,14 +291,14 @@ pub fn find_onnx_model_files(path: &Path) -> Option<ResolvedOnnxFiles> {
         path.join("model.onnx"),
     ]
     .into_iter()
-    .find(|p| p.is_file())?;
+    .find(|p| is_non_empty_file(p))?;
 
     let tokenizer_path = path.join("tokenizer.json");
-    if !tokenizer_path.is_file() {
+    if !is_non_empty_file(&tokenizer_path) {
         return None;
     }
 
-    let config_path = Some(path.join("config.json")).filter(|p| p.is_file());
+    let config_path = Some(path.join("config.json")).filter(|p| is_non_empty_file(p));
 
     Some(ResolvedOnnxFiles {
         model_dir: path.to_path_buf(),
@@ -296,6 +306,29 @@ pub fn find_onnx_model_files(path: &Path) -> Option<ResolvedOnnxFiles> {
         tokenizer_path,
         config_path,
     })
+}
+
+/// Locate and validate ONNX model assets for `model_id` at `location`.
+///
+/// For known catalog models ([`find_model_spec`]), requires every file declared
+/// in [`ModelSpec::files`] (including external weight sidecars such as
+/// `onnx/model_quantized.onnx_data`) to exist as a non-empty regular file under
+/// the resolved model directory. For unlisted/custom models, preserves generic
+/// `.onnx` + `tokenizer.json` discovery (requiring non-empty regular files).
+pub fn find_onnx_model_files_for_model(
+    model_id: &str,
+    location: &Path,
+) -> Option<ResolvedOnnxFiles> {
+    let resolved = find_onnx_model_files(location)?;
+    if let Some(spec) = find_model_spec(model_id)
+        && !spec
+            .files
+            .iter()
+            .all(|rel| is_non_empty_file(&resolved.model_dir.join(rel)))
+    {
+        return None;
+    }
+    Some(resolved)
 }
 
 /// List supported models and any additional cached model directories under `models_root`.
@@ -310,7 +343,7 @@ pub fn list_models_in(models_root: &Path) -> Vec<ModelStatus> {
         known_dirs.insert(sanitized.clone());
         let dir = models_root.join(&sanitized);
         let (files_present, total_bytes) = scan_model_dir(&dir);
-        let state = if find_onnx_model_files(&dir).is_some() {
+        let state = if find_onnx_model_files_for_model(spec.id, &dir).is_some() {
             ModelInstallState::Installed
         } else if !files_present.is_empty() {
             ModelInstallState::Partial
@@ -346,7 +379,8 @@ pub fn list_models_in(models_root: &Path) -> Vec<ModelStatus> {
 
         for (dir_name, dir_path) in extra_dirs {
             let (files_present, total_bytes) = scan_model_dir(&dir_path);
-            let state = if find_onnx_model_files(&dir_path).is_some() {
+            let model_id = dir_name.replace("--", "/");
+            let state = if find_onnx_model_files_for_model(&model_id, &dir_path).is_some() {
                 ModelInstallState::Installed
             } else if !files_present.is_empty() {
                 ModelInstallState::Partial
@@ -354,7 +388,7 @@ pub fn list_models_in(models_root: &Path) -> Vec<ModelStatus> {
                 ModelInstallState::NotInstalled
             };
             statuses.push(ModelStatus {
-                id: dir_name.replace("--", "/"),
+                id: model_id,
                 description: None,
                 path: dir_path,
                 state,
@@ -760,17 +794,27 @@ mod tests {
         assert_eq!(initial[0].id, DEFAULT_ONNX_MODEL_ID);
         assert_eq!(initial[0].state, ModelInstallState::NotInstalled);
 
-        // Create installed model
+        // Create partial model (missing external weights file -> Partial, not Installed)
         let model_dir = resolve_model_dir_in(&root, DEFAULT_ONNX_MODEL_ID).unwrap();
         fs::create_dir_all(model_dir.join("onnx")).unwrap();
         fs::write(model_dir.join("onnx/model_quantized.onnx"), vec![1u8; 64]).unwrap();
         fs::write(model_dir.join("tokenizer.json"), vec![2u8; 32]).unwrap();
         fs::write(model_dir.join("config.json"), vec![3u8; 16]).unwrap();
 
+        let partial = list_models_in(&root);
+        assert_eq!(partial[0].state, ModelInstallState::Partial);
+
+        // Add external weights data file -> Installed
+        fs::write(
+            model_dir.join("onnx/model_quantized.onnx_data"),
+            vec![4u8; 128],
+        )
+        .unwrap();
+
         let installed = list_models_in(&root);
         assert_eq!(installed[0].state, ModelInstallState::Installed);
-        assert_eq!(installed[0].total_bytes, 112);
-        assert_eq!(installed[0].files_present.len(), 3);
+        assert_eq!(installed[0].total_bytes, 240);
+        assert_eq!(installed[0].files_present.len(), 4);
 
         // Traversal attempts fail before touching disk
         assert!(matches!(
@@ -816,6 +860,10 @@ mod tests {
                 get(|| async { vec![0xABu8; 128] }),
             )
             .route(
+                "/onnx-community/bge-small-en-v1.5-ONNX/resolve/main/onnx/model_quantized.onnx_data",
+                get(|| async { vec![0xCDu8; 256] }),
+            )
+            .route(
                 "/onnx-community/bge-small-en-v1.5-ONNX/resolve/main/tokenizer.json",
                 get(|| async { r#"{"version":"1.0"}"# }),
             )
@@ -837,9 +885,9 @@ mod tests {
         let summary = download_model_in(&root, DEFAULT_ONNX_MODEL_ID, &base_url, false)
             .await
             .unwrap();
-        assert_eq!(summary.downloaded_files.len(), 3);
+        assert_eq!(summary.downloaded_files.len(), 4);
         assert!(summary.skipped_files.is_empty());
-        assert!(summary.total_bytes > 128);
+        assert!(summary.total_bytes > 384);
         assert!(find_onnx_model_files(&summary.model_dir).is_some());
 
         #[cfg(unix)]
@@ -860,7 +908,106 @@ mod tests {
             .await
             .unwrap();
         assert!(second.downloaded_files.is_empty());
-        assert_eq!(second.skipped_files.len(), 3);
+        assert_eq!(second.skipped_files.len(), 4);
+
+        server.abort();
+    }
+
+    #[test]
+    fn zero_byte_onnx_data_is_treated_as_partial_and_incomplete() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("models");
+        let model_dir = resolve_model_dir_in(&root, DEFAULT_ONNX_MODEL_ID).unwrap();
+        fs::create_dir_all(model_dir.join("onnx")).unwrap();
+        fs::write(model_dir.join("onnx/model_quantized.onnx"), vec![1u8; 64]).unwrap();
+        fs::write(model_dir.join("onnx/model_quantized.onnx_data"), b"").unwrap();
+        fs::write(model_dir.join("tokenizer.json"), vec![2u8; 32]).unwrap();
+        fs::write(model_dir.join("config.json"), vec![3u8; 16]).unwrap();
+
+        assert!(find_onnx_model_files_for_model(DEFAULT_ONNX_MODEL_ID, &model_dir).is_none());
+        let statuses = list_models_in(&root);
+        assert_eq!(statuses[0].state, ModelInstallState::Partial);
+
+        // Unlisted/custom model IDs still use generic non-empty `.onnx` + `tokenizer.json` discovery
+        let custom_dir = tmp.path().join("custom-model");
+        fs::create_dir_all(&custom_dir).unwrap();
+        fs::write(custom_dir.join("model.onnx"), b"onnx").unwrap();
+        fs::write(custom_dir.join("tokenizer.json"), b"{}").unwrap();
+        assert!(find_onnx_model_files_for_model("custom/my-model", &custom_dir).is_some());
+
+        // 0-byte `.onnx` in an unlisted/custom model is rejected
+        fs::write(custom_dir.join("model.onnx"), b"").unwrap();
+        assert!(find_onnx_model_files_for_model("custom/my-model", &custom_dir).is_none());
+    }
+
+    #[tokio::test]
+    async fn download_model_in_resumes_partial_three_file_install_with_private_permissions() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("models");
+        let model_dir = resolve_model_dir_in(&root, DEFAULT_ONNX_MODEL_ID).unwrap();
+        fs::create_dir_all(model_dir.join("onnx")).unwrap();
+        fs::write(
+            model_dir.join("onnx/model_quantized.onnx"),
+            vec![0xABu8; 64],
+        )
+        .unwrap();
+        fs::write(model_dir.join("tokenizer.json"), r#"{"version":"1.0"}"#).unwrap();
+        fs::write(model_dir.join("config.json"), r#"{"hidden_size":384}"#).unwrap();
+
+        assert_eq!(list_models_in(&root)[0].state, ModelInstallState::Partial);
+        assert!(find_onnx_model_files_for_model(DEFAULT_ONNX_MODEL_ID, &model_dir).is_none());
+
+        // Only serve the missing external weights file; existing files must be skipped.
+        let app = Router::new().route(
+            "/onnx-community/bge-small-en-v1.5-ONNX/resolve/main/onnx/model_quantized.onnx_data",
+            get(|| async { vec![0xCDu8; 256] }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let base_url = format!("http://{addr}");
+        let summary = download_model_in(&root, DEFAULT_ONNX_MODEL_ID, &base_url, false)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            summary.downloaded_files,
+            vec!["onnx/model_quantized.onnx_data".to_string()]
+        );
+        assert_eq!(
+            summary.skipped_files,
+            vec![
+                "onnx/model_quantized.onnx".to_string(),
+                "tokenizer.json".to_string(),
+                "config.json".to_string(),
+            ]
+        );
+        assert_eq!(list_models_in(&root)[0].state, ModelInstallState::Installed);
+        assert!(
+            find_onnx_model_files_for_model(DEFAULT_ONNX_MODEL_ID, &summary.model_dir).is_some()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let onnx_dir_mode = fs::metadata(summary.model_dir.join("onnx"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(onnx_dir_mode, 0o700);
+            let data_file_mode =
+                fs::metadata(summary.model_dir.join("onnx/model_quantized.onnx_data"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+            assert_eq!(data_file_mode, 0o600);
+        }
 
         server.abort();
     }

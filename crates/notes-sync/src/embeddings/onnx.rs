@@ -24,7 +24,7 @@ use crate::config::{
     EmbeddingConfig,
 };
 
-use super::models::{find_onnx_model_files, resolve_model_location};
+use super::models::{find_onnx_model_files_for_model, resolve_model_location};
 use super::provider::{EmbeddingError, EmbeddingProvider, override_tokenizer_max_length};
 
 /// Provider identifier for the local ONNX Runtime backend.
@@ -458,9 +458,9 @@ fn load_onnx_state(
     max_tokens: usize,
     query_prefix: Option<&str>,
 ) -> Result<OnnxState, EmbeddingError> {
-    let files = find_onnx_model_files(location).ok_or_else(|| {
+    let files = find_onnx_model_files_for_model(model_id, location).ok_or_else(|| {
         EmbeddingError::ModelLoad(format!(
-            "local ONNX model `{model_id}` not found at `{}`. \
+            "local ONNX model `{model_id}` not found or incomplete at `{}`. \
              Run `notes models download {model_id}` (or `notes models download`) to install it locally.",
             location.display()
         ))
@@ -635,6 +635,27 @@ fn compute_model_fingerprint(
     std::io::copy(&mut file, &mut hasher).map_err(|err| {
         EmbeddingError::ModelLoad(format!("failed to hash {}: {err}", model_path.display()))
     })?;
+
+    // Include sibling external-weights file (`<model>.onnx_data`) when present
+    // so swapping quantized weights invalidates cached embeddings.
+    let mut external_data_os = model_path.as_os_str().to_os_string();
+    external_data_os.push("_data");
+    let external_data_path = PathBuf::from(external_data_os);
+    if external_data_path.is_file() {
+        hasher.update(b"\0onnx_data\0");
+        let mut data_file = fs::File::open(&external_data_path).map_err(|err| {
+            EmbeddingError::ModelLoad(format!(
+                "failed to open {}: {err}",
+                external_data_path.display()
+            ))
+        })?;
+        std::io::copy(&mut data_file, &mut hasher).map_err(|err| {
+            EmbeddingError::ModelLoad(format!(
+                "failed to hash {}: {err}",
+                external_data_path.display()
+            ))
+        })?;
+    }
 
     Ok(hex::encode(hasher.finalize()))
 }
@@ -852,6 +873,73 @@ mod tests {
             msg.contains("notes models download"),
             "expected actionable `notes models download` hint, got: {msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn missing_onnx_data_returns_actionable_download_hint() {
+        let tmp = TempDir::new().unwrap();
+        let partial_dir = tmp.path().join("partial-onnx");
+        fs::create_dir_all(partial_dir.join("onnx")).unwrap();
+        fs::write(partial_dir.join("onnx/model_quantized.onnx"), b"stub").unwrap();
+        fs::write(partial_dir.join("tokenizer.json"), b"{}").unwrap();
+        fs::write(partial_dir.join("config.json"), b"{}").unwrap();
+
+        let provider = LocalOnnxProvider::new(DEFAULT_ONNX_MODEL_ID, partial_dir, 512, 16).unwrap();
+        let err = provider.initialize().await.unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            matches!(err, EmbeddingError::ModelLoad(_)),
+            "expected ModelLoad, got {err:?}"
+        );
+        assert!(
+            msg.contains("notes models download"),
+            "expected actionable `notes models download` hint, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn fingerprint_changes_when_external_onnx_data_changes() {
+        let tmp = TempDir::new().unwrap();
+        let onnx_dir = tmp.path().join("onnx");
+        fs::create_dir_all(&onnx_dir).unwrap();
+        let model_path = onnx_dir.join("model_quantized.onnx");
+        let data_path = onnx_dir.join("model_quantized.onnx_data");
+
+        fs::write(&model_path, b"graph-bytes").unwrap();
+        let fp_no_data = compute_model_fingerprint(
+            DEFAULT_ONNX_MODEL_ID,
+            512,
+            Some(BGE_QUERY_PREFIX),
+            None,
+            b"{}",
+            &model_path,
+        )
+        .unwrap();
+
+        fs::write(&data_path, b"weights-v1").unwrap();
+        let fp_v1 = compute_model_fingerprint(
+            DEFAULT_ONNX_MODEL_ID,
+            512,
+            Some(BGE_QUERY_PREFIX),
+            None,
+            b"{}",
+            &model_path,
+        )
+        .unwrap();
+
+        fs::write(&data_path, b"weights-v2").unwrap();
+        let fp_v2 = compute_model_fingerprint(
+            DEFAULT_ONNX_MODEL_ID,
+            512,
+            Some(BGE_QUERY_PREFIX),
+            None,
+            b"{}",
+            &model_path,
+        )
+        .unwrap();
+
+        assert_ne!(fp_no_data, fp_v1);
+        assert_ne!(fp_v1, fp_v2);
     }
 
     #[test]
