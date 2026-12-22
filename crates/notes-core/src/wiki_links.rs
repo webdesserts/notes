@@ -226,6 +226,262 @@ pub fn extract_linked_notes(content: &str) -> Vec<String> {
     result
 }
 
+/// A line-attributed, `#`-safe wiki link parsed by [`parse_wiki_links_with_lines`].
+///
+/// Preserves [`Self::raw_target`] **before** splitting on `#` so callers (such
+/// as `GraphIndex`) can resolve vault filenames that legitimately contain `#`
+/// (e.g. `Queue #7 & #8.md`) before falling back to splitting a `#heading`
+/// fragment via [`Self::split_target`] or [`Self::split_target_candidates`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocatedWikiLink {
+    /// Full trimmed target before any `|alias`, without splitting on `#`.
+    pub raw_target: String,
+    /// Display alias after `|`, if present and non-empty.
+    pub alias: Option<String>,
+    /// 1-based line number where this link appears (matching `content.split('\n')`).
+    pub line: usize,
+    /// Whether this is an embed (`![[...]]`).
+    pub is_embed: bool,
+}
+
+impl LocatedWikiLink {
+    /// Returns `true` if this link targets a heading/block within the current
+    /// note (e.g. `[[#Heading]]` or `[[#^block-id]]`).
+    pub fn is_within_note(&self) -> bool {
+        self.raw_target.starts_with('#')
+    }
+
+    /// Split [`Self::raw_target`] into `(note_part, Option<heading_part>)` at
+    /// the last `#` character.
+    ///
+    /// - `"Note#Heading"` -> `("Note", Some("Heading"))`
+    /// - `"Queue #7 & #8#Summary"` -> `("Queue #7 & #8", Some("Summary"))`
+    /// - `"#Local Heading"` -> `("", Some("Local Heading"))`
+    /// - `"Plain Note"` -> `("Plain Note", None)`
+    pub fn split_target(&self) -> (&str, Option<&str>) {
+        if let Some(pos) = self.raw_target.rfind('#') {
+            (self.raw_target[..pos].trim(), Some(&self.raw_target[pos + 1..]))
+        } else {
+            (self.raw_target.as_str(), None)
+        }
+    }
+
+    /// Return candidate `(note_part, Option<heading_part>)` pairs in resolution
+    /// order so callers can resolve `#`-containing filenames before falling
+    /// back to `#heading` splits:
+    ///
+    /// 1. For within-note links (`raw_target` starts with `#`), yields only
+    ///    `("", Some(&raw_target[1..]))`.
+    /// 2. Otherwise, yields `(raw_target, None)` first (exact filename match),
+    ///    followed by splits at each `#` from right to left.
+    pub fn split_target_candidates(&self) -> Vec<(&str, Option<&str>)> {
+        if let Some(fragment) = self.raw_target.strip_prefix('#') {
+            return vec![("", Some(fragment))];
+        }
+
+        let mut candidates = vec![(self.raw_target.as_str(), None)];
+        for (pos, _) in self.raw_target.rmatch_indices('#') {
+            candidates.push((self.raw_target[..pos].trim(), Some(&self.raw_target[pos + 1..])));
+        }
+        candidates
+    }
+}
+
+/// Parse all wiki links from Markdown `content` with 1-based line numbers,
+/// preserving `#` in [`LocatedWikiLink::raw_target`] and skipping links inside
+/// fenced code blocks and inline code spans.
+pub fn parse_wiki_links_with_lines(content: &str) -> Vec<LocatedWikiLink> {
+    let mut links = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+
+    for (idx, raw_line) in content.split('\n').enumerate() {
+        let line_number = idx + 1;
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+
+        let (indent, rest) = leading_spaces(line);
+
+        if let Some((fence_ch, fence_len)) = fence {
+            if indent <= 3 && is_closing_code_fence(rest, fence_ch, fence_len) {
+                fence = None;
+            }
+            continue;
+        }
+
+        if indent <= 3
+            && let Some((fence_ch, fence_len)) = parse_opening_code_fence(rest)
+        {
+            fence = Some((fence_ch, fence_len));
+            continue;
+        }
+
+        scan_line_wiki_links(line, line_number, &mut links);
+    }
+
+    links
+}
+
+fn leading_spaces(line: &str) -> (usize, &str) {
+    let mut count = 0usize;
+    let mut byte_idx = 0usize;
+    for (idx, ch) in line.char_indices() {
+        if ch == ' ' {
+            count += 1;
+            byte_idx = idx + 1;
+        } else {
+            return (count, &line[byte_idx..]);
+        }
+    }
+    (count, "")
+}
+
+fn parse_opening_code_fence(rest: &str) -> Option<(char, usize)> {
+    let ch = rest.chars().next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let len = rest.bytes().take_while(|&b| b == ch as u8).count();
+    if len < 3 {
+        return None;
+    }
+    if ch == '`' && rest[len..].contains('`') {
+        return None;
+    }
+    Some((ch, len))
+}
+
+fn is_closing_code_fence(rest: &str, ch: char, min_len: usize) -> bool {
+    let len = rest.bytes().take_while(|&b| b == ch as u8).count();
+    if len < min_len {
+        return false;
+    }
+    rest[len..].bytes().all(|b| b == b' ' || b == b'\t')
+}
+
+fn scan_line_wiki_links(line: &str, line_number: usize, out: &mut Vec<LocatedWikiLink>) {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        // Skip inline code spans (`...`, ``...``, etc.) on this line.
+        if bytes[i] == b'`' {
+            let run_len = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            if let Some(close_end) = find_closing_backticks(bytes, i + run_len, run_len) {
+                i = close_end;
+            } else {
+                // Unclosed backtick run: treat as literal text.
+                i += run_len;
+            }
+            continue;
+        }
+
+        // Embed: ![[...]]
+        if i + 2 < len
+            && bytes[i] == b'!'
+            && bytes[i + 1] == b'['
+            && bytes[i + 2] == b'['
+            && let Some((link, end)) = parse_located_link_at(line, i + 1, line_number, true)
+        {
+            out.push(link);
+            i = end;
+            continue;
+        }
+
+        // Regular link: [[...]] (not preceded by '!')
+        if i + 1 < len
+            && bytes[i] == b'['
+            && bytes[i + 1] == b'['
+            && (i == 0 || bytes[i - 1] != b'!')
+            && let Some((link, end)) = parse_located_link_at(line, i, line_number, false)
+        {
+            out.push(link);
+            i = end;
+            continue;
+        }
+
+        i += 1;
+    }
+}
+
+fn find_closing_backticks(bytes: &[u8], start: usize, run_len: usize) -> Option<usize> {
+    let len = bytes.len();
+    let mut i = start;
+    while i < len {
+        if bytes[i] == b'`' {
+            let found = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            if found == run_len {
+                return Some(i + found);
+            }
+            i += found;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn parse_located_link_at(
+    line: &str,
+    start: usize,
+    line_number: usize,
+    is_embed: bool,
+) -> Option<(LocatedWikiLink, usize)> {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    if start + 1 >= len || bytes[start] != b'[' || bytes[start + 1] != b'[' {
+        return None;
+    }
+
+    let content_start = start + 2;
+    let mut i = content_start;
+    let mut depth = 1usize;
+
+    while i < len {
+        if i + 1 < len && bytes[i] == b']' && bytes[i + 1] == b']' {
+            depth -= 1;
+            if depth == 0 {
+                let inner = &line[content_start..i];
+                let (raw_target, alias) = if let Some(pipe_pos) = inner.find('|') {
+                    let target = inner[..pipe_pos].trim();
+                    let alias_raw = &inner[pipe_pos + 1..];
+                    let alias = if alias_raw.is_empty() {
+                        None
+                    } else {
+                        Some(alias_raw.to_string())
+                    };
+                    (target, alias)
+                } else {
+                    (inner.trim(), None)
+                };
+
+                if raw_target.is_empty() {
+                    return None;
+                }
+
+                return Some((
+                    LocatedWikiLink {
+                        raw_target: raw_target.to_string(),
+                        alias,
+                        line: line_number,
+                        is_embed,
+                    },
+                    i + 2,
+                ));
+            }
+            i += 2;
+            continue;
+        }
+        if i + 1 < len && bytes[i] == b'[' && bytes[i + 1] == b'[' {
+            depth += 1;
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,5 +686,122 @@ mod tests {
         let notes = extract_linked_notes(content);
 
         assert_eq!(notes, vec!["Note".to_string()]);
+    }
+
+    #[test]
+    fn located_links_track_lines_aliases_embeds_and_crlf() {
+        let content = "Line 1 [[Alpha]] and [[Beta|B]]\r\n\r\nLine 3 ![[Diagram.png]]\r\n";
+        let links = parse_wiki_links_with_lines(content);
+
+        assert_eq!(
+            links,
+            vec![
+                LocatedWikiLink {
+                    raw_target: "Alpha".to_string(),
+                    alias: None,
+                    line: 1,
+                    is_embed: false,
+                },
+                LocatedWikiLink {
+                    raw_target: "Beta".to_string(),
+                    alias: Some("B".to_string()),
+                    line: 1,
+                    is_embed: false,
+                },
+                LocatedWikiLink {
+                    raw_target: "Diagram.png".to_string(),
+                    alias: None,
+                    line: 3,
+                    is_embed: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn located_links_preserve_hash_in_raw_target_and_provide_safe_splits() {
+        let content = "\
+See [[Queue #7 & #8]] and [[Queue #7 & #8#Summary|Ep Summary]]
+Also [[Glass Parity Plan (ui#6)|Glass]] and [[Note#Section #1]]
+Within-note [[#Local Heading]] and [[#^blk-1]]";
+        let links = parse_wiki_links_with_lines(content);
+
+        assert_eq!(links.len(), 6);
+
+        // 1. Filename with multiple `#` and no heading
+        assert_eq!(links[0].raw_target, "Queue #7 & #8");
+        assert_eq!(links[0].line, 1);
+        assert_eq!(
+            links[0].split_target_candidates(),
+            vec![
+                ("Queue #7 & #8", None),
+                ("Queue #7 &", Some("8")),
+                ("Queue", Some("7 & #8")),
+            ]
+        );
+
+        // 2. Filename with `#` AND `#Heading` AND `|Alias`
+        assert_eq!(links[1].raw_target, "Queue #7 & #8#Summary");
+        assert_eq!(links[1].alias.as_deref(), Some("Ep Summary"));
+        assert_eq!(links[1].split_target(), ("Queue #7 & #8", Some("Summary")));
+        assert_eq!(
+            links[1].split_target_candidates()[0],
+            ("Queue #7 & #8#Summary", None)
+        );
+        assert_eq!(
+            links[1].split_target_candidates()[1],
+            ("Queue #7 & #8", Some("Summary"))
+        );
+
+        // 3. Filename with `(ui#6)` and alias
+        assert_eq!(links[2].raw_target, "Glass Parity Plan (ui#6)");
+        assert_eq!(links[2].alias.as_deref(), Some("Glass"));
+        assert_eq!(links[2].line, 2);
+
+        // 4. Heading itself containing `#`
+        assert_eq!(links[3].raw_target, "Note#Section #1");
+        assert_eq!(
+            links[3].split_target_candidates(),
+            vec![
+                ("Note#Section #1", None),
+                ("Note#Section", Some("1")),
+                ("Note", Some("Section #1")),
+            ]
+        );
+
+        // 5 & 6. Within-note links
+        assert!(links[4].is_within_note());
+        assert_eq!(links[4].line, 3);
+        assert_eq!(links[4].split_target(), ("", Some("Local Heading")));
+        assert_eq!(
+            links[4].split_target_candidates(),
+            vec![("", Some("Local Heading"))]
+        );
+        assert!(links[5].is_within_note());
+        assert_eq!(links[5].split_target(), ("", Some("^blk-1")));
+    }
+
+    #[test]
+    fn located_links_skip_fenced_code_and_inline_code() {
+        let content = "\
+Before [[Keep1]] and `[[InlineIgnored]]` and ``[[DoubleTickIgnored]]``
+```markdown
+[[FencedBacktickIgnored]]
+```
+~~~
+[[FencedTildeIgnored]]
+~~~
+Unclosed `tick still parses [[Keep2]]
+Empty [[]] and [[   ]] and [[EmptyAlias|]]";
+        let links = parse_wiki_links_with_lines(content);
+
+        assert_eq!(links.len(), 3);
+        assert_eq!(links[0].raw_target, "Keep1");
+        assert_eq!(links[0].line, 1);
+        assert_eq!(links[1].raw_target, "Keep2");
+        assert_eq!(links[1].line, 8);
+        assert_eq!(links[2].raw_target, "EmptyAlias");
+        assert_eq!(links[2].alias, None);
+        assert_eq!(links[2].line, 9);
     }
 }
