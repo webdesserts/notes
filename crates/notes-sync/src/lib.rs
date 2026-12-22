@@ -15,7 +15,7 @@ use rmcp::transport::streamable_http_server::{
 };
 
 pub mod cli;
-mod config;
+pub mod config;
 mod embeddings;
 mod graph;
 mod tools;
@@ -27,7 +27,7 @@ mod watcher;
 use notes_core::sections;
 use notes_core::storage;
 
-pub use config::Config;
+pub use config::{Config, DEFAULT_EXCLUDED_FOLDERS, EmbeddingConfig, EmbeddingProviderKind, SearchConfig};
 use embeddings::EmbeddingManager;
 use graph::GraphIndex;
 use storage::FileStorage;

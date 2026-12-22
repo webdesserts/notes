@@ -10,6 +10,7 @@ use std::path::Path;
 use tokio::fs;
 
 use super::common::normalize_vault_path;
+use crate::config::DEFAULT_EXCLUDED_FOLDERS;
 use crate::embeddings::EmbeddingManager;
 use crate::graph::GraphIndex;
 use crate::graph::pagerank::{personalized_pagerank, resolve_note_ref};
@@ -31,10 +32,6 @@ const MIN_SIMILARITY: f32 = 0.3;
 const GRAPH_WEIGHT: f32 = 0.3;
 /// Number of top graph-proximity notes recommend considers besides the semantic matches
 const GRAPH_CANDIDATES: usize = 20;
-/// Vault folders excluded by default from `search` and `recommend`: retired notes
-/// (`archive/`) and private notes (`private/`). `personal/` stays searchable by default.
-const DEFAULT_EXCLUDED_PREFIXES: [&str; 2] = ["archive/", "private/"];
-
 /// Normalize a folder prefix for opt-in matching (using shared vault-path
 /// normalization, ASCII-lowercased, with a single trailing `/`). Returns `None`
 /// for empty/root inputs so an empty string cannot bypass default exclusions.
@@ -49,7 +46,7 @@ fn normalize_folder_prefix(raw: &str) -> Option<String> {
 /// Whether `path` (vault-relative) is excluded given `include_folders` opt-ins.
 fn is_path_excluded(path: &str, include_folders: &[String]) -> bool {
     let normalized = normalize_vault_path(path).to_ascii_lowercase();
-    let default_excluded = DEFAULT_EXCLUDED_PREFIXES
+    let default_excluded = DEFAULT_EXCLUDED_FOLDERS
         .iter()
         .any(|prefix| normalized.starts_with(prefix));
     if !default_excluded {

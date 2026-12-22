@@ -42,10 +42,6 @@ pub const CANDLE_MINILM_MAX_POSITION_EMBEDDINGS: usize = 512;
 #[derive(Debug, thiserror::Error)]
 pub enum EmbeddingError {
     /// Provider was invoked before initialization completed.
-    #[expect(
-        dead_code,
-        reason = "typed error variant for future LocalOnnxProvider and HTTP providers"
-    )]
     #[error("embedding provider is not initialized: {0}")]
     NotInitialized(String),
 
@@ -66,32 +62,14 @@ pub enum EmbeddingError {
     TaskJoin(#[from] tokio::task::JoinError),
 
     /// Endpoint URL could not be parsed or uses an unsupported scheme.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "constructed by validate_loopback_endpoint for future HTTP providers"
-        )
-    )]
     #[error("invalid embedding endpoint URL `{url}`: {reason}")]
     InvalidEndpoint { url: String, reason: String },
 
     /// Endpoint URL targets a non-loopback host when loopback-only mode is enforced.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "constructed by validate_loopback_endpoint for future HTTP providers"
-        )
-    )]
     #[error("non-loopback embedding endpoint rejected: `{url}` ({reason})")]
     NonLoopbackEndpoint { url: String, reason: String },
 
     /// HTTP transport or remote API error for HTTP-backed providers.
-    #[expect(
-        dead_code,
-        reason = "typed error variant for future optional HTTP providers"
-    )]
     #[error("HTTP embedding request failed: {0}")]
     Http(String),
 }
@@ -106,13 +84,6 @@ pub enum EmbeddingError {
 /// Any future HTTP provider calling this guard should also configure its client
 /// with `reqwest::redirect::Policy::none()` so a local endpoint cannot redirect
 /// vault text off-host via a `302` or other HTTP redirect.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "loopback guard for optional HTTP embedding providers"
-    )
-)]
 pub fn validate_loopback_endpoint(endpoint: &str) -> Result<reqwest::Url, EmbeddingError> {
     let url = reqwest::Url::parse(endpoint).map_err(|err| EmbeddingError::InvalidEndpoint {
         url: endpoint.to_string(),
@@ -144,13 +115,6 @@ pub fn validate_loopback_endpoint(endpoint: &str) -> Result<reqwest::Url, Embedd
     })
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "helper for validate_loopback_endpoint"
-    )
-)]
 fn is_loopback_host(host: &url::Host<&str>) -> bool {
     match host {
         url::Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),

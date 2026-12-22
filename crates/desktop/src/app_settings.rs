@@ -15,6 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use app_config::{AppPaths, ResolveOptions};
+use notes::config::{EmbeddingConfig, SearchConfig};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 
@@ -109,7 +110,9 @@ fn create_private_dir(dir: &Path) -> Result<()> {
 /// Persistent app-level settings (`config.toml`).
 ///
 /// All fields have safe defaults (no vault path, no relay URL, Launch at Login
-/// unset, embedded relay listening).
+/// unset, embedded relay listening, default embedding & search config).
+/// Unknown top-level keys and unknown keys inside `[embeddings]` / `[search]`
+/// are preserved across UI settings saves.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -122,6 +125,15 @@ pub struct AppSettings {
     autostart_enabled: Option<bool>,
     /// Whether this install hosts the embedded relay on `0.0.0.0:3340`.
     relay_listen: bool,
+    /// Shared semantic embedding backend configuration (`[embeddings]`).
+    #[serde(skip_serializing_if = "EmbeddingConfig::is_default")]
+    embeddings: EmbeddingConfig,
+    /// Shared search & recommendation defaults (`[search]`).
+    #[serde(skip_serializing_if = "SearchConfig::is_default")]
+    search: SearchConfig,
+    /// Unknown/advanced top-level keys preserved across UI settings saves.
+    #[serde(flatten)]
+    extra: toml::Table,
 }
 
 impl Default for AppSettings {
@@ -131,6 +143,9 @@ impl Default for AppSettings {
             relay_url: None,
             autostart_enabled: None,
             relay_listen: true,
+            embeddings: EmbeddingConfig::default(),
+            search: SearchConfig::default(),
+            extra: toml::Table::new(),
         }
     }
 }
@@ -156,7 +171,22 @@ impl AppSettings {
     fn normalized(mut self) -> Self {
         self.vault_path = self.vault_path.filter(|p| !p.as_os_str().is_empty());
         self.relay_url = self.relay_url.filter(|s| !s.is_empty());
+        self.embeddings = self.embeddings.normalized();
         self
+    }
+
+    /// Update only the desktop UI settings fields (`relay_url`, `vault_path`) and
+    /// persist atomically, preserving all other settings (`relay_listen`,
+    /// `autostart_enabled`, `[embeddings]`, `[search]`, and any unknown keys).
+    pub fn update_ui_settings(
+        paths: &NotesDesktopPaths,
+        relay_url: Option<String>,
+        vault_path: PathBuf,
+    ) -> Result<()> {
+        let mut settings = Self::load(paths)?;
+        settings.set_relay_url(relay_url);
+        settings.set_vault_path(vault_path);
+        settings.save(paths)
     }
 
     pub fn vault_path(&self) -> Option<&Path> {
@@ -165,6 +195,14 @@ impl AppSettings {
 
     pub fn relay_url(&self) -> Option<&str> {
         self.relay_url.as_deref()
+    }
+
+    pub fn embeddings(&self) -> &EmbeddingConfig {
+        &self.embeddings
+    }
+
+    pub fn search(&self) -> &SearchConfig {
+        &self.search
     }
 
     /// Whether this install hosts the embedded relay (`0.0.0.0:3340`).
@@ -217,6 +255,9 @@ impl From<LegacyStore> for AppSettings {
             // Only an absent key defaults to `true`; an explicit `false` (set
             // on paired hosts after the relay cutover) is preserved.
             relay_listen: legacy.relay_listen.unwrap_or(true),
+            embeddings: EmbeddingConfig::default(),
+            search: SearchConfig::default(),
+            extra: toml::Table::new(),
         }
         .normalized()
     }
@@ -585,6 +626,120 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&paths.admin_token_file).unwrap(),
             "short"
+        );
+    }
+
+    #[test]
+    fn save_settings_preserves_embeddings_search_exclusions_and_unknown_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_home, paths) = layout(tmp.path());
+        paths.ensure_dirs().unwrap();
+
+        fs::write(
+            &paths.config_file,
+            r#"
+vault_path = "/tmp/old-vault"
+relay_url = "https://old-relay.example.com/"
+autostart_enabled = true
+relay_listen = false
+experimental_flag = true
+
+[embeddings]
+provider = "local-onnx"
+model_id = "onnx-community/bge-small-en-v1.5-ONNX"
+model_path = "/custom/models/bge"
+max_tokens = 512
+batch_size = 32
+endpoint = "http://127.0.0.1:8081/v1/embeddings"
+quantization = "q8"
+coreml_ep = true
+
+[search]
+excluded_folders = ["archive/", "private/", "drafts/"]
+recommend_min_score = 0.6
+rrf_k = 50.0
+debug_signals = true
+"#,
+        )
+        .unwrap();
+
+        // Simulate the exact persistence path executed by `commands::save_settings`.
+        AppSettings::update_ui_settings(
+            &paths,
+            Some("https://new-relay.example.com/".to_string()),
+            PathBuf::from("/tmp/new-vault"),
+        )
+        .unwrap();
+
+        assert_eq!(mode(&paths.config_file), 0o600);
+
+        let reloaded = AppSettings::load(&paths).unwrap();
+        assert_eq!(reloaded.vault_path(), Some(Path::new("/tmp/new-vault")));
+        assert_eq!(reloaded.relay_url(), Some("https://new-relay.example.com/"));
+        assert_eq!(reloaded.autostart_enabled(), Some(true));
+        assert!(!reloaded.relay_listen());
+
+        // Known + unknown [embeddings] fields survived intact.
+        let emb = reloaded.embeddings();
+        assert_eq!(
+            emb.provider,
+            notes::config::EmbeddingProviderKind::LocalOnnx
+        );
+        assert_eq!(
+            emb.model_id.as_deref(),
+            Some("onnx-community/bge-small-en-v1.5-ONNX")
+        );
+        assert_eq!(emb.model_path.as_deref(), Some(Path::new("/custom/models/bge")));
+        assert_eq!(emb.max_tokens, Some(512));
+        assert_eq!(emb.batch_size, 32);
+        assert_eq!(
+            emb.endpoint.as_deref(),
+            Some("http://127.0.0.1:8081/v1/embeddings")
+        );
+        assert_eq!(
+            emb.extra.get("quantization"),
+            Some(&toml::Value::String("q8".to_string()))
+        );
+        assert_eq!(
+            emb.extra.get("coreml_ep"),
+            Some(&toml::Value::Boolean(true))
+        );
+
+        // Known + unknown [search] fields survived intact.
+        let search = reloaded.search();
+        assert_eq!(
+            search.excluded_folders,
+            vec!["archive/", "private/", "drafts/"]
+        );
+        assert_eq!(search.recommend_min_score, 0.6);
+        assert_eq!(search.rrf_k, 50.0);
+        assert_eq!(
+            search.extra.get("debug_signals"),
+            Some(&toml::Value::Boolean(true))
+        );
+
+        // Verify raw TOML on disk retains unknown top-level keys as well.
+        let raw: toml::Table =
+            toml::from_str(&fs::read_to_string(&paths.config_file).unwrap()).unwrap();
+        assert_eq!(
+            raw.get("experimental_flag"),
+            Some(&toml::Value::Boolean(true))
+        );
+    }
+
+    #[test]
+    fn existing_config_without_embeddings_or_search_defaults_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_home, paths) = layout(tmp.path());
+        paths.ensure_dirs().unwrap();
+        fs::write(&paths.config_file, "vault_path = \"/tmp/notes\"\n").unwrap();
+
+        let s = AppSettings::load(&paths).unwrap();
+        assert_eq!(s.embeddings(), &EmbeddingConfig::default());
+        assert_eq!(s.search(), &SearchConfig::default());
+        assert_eq!(
+            s.search().excluded_folders,
+            vec!["archive/", "private/"]
         );
     }
 }

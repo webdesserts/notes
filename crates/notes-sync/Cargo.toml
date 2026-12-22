@@ -42,6 +42,10 @@ tokio.workspace = true
 # Serialization
 serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
+
+# XDG config/state paths + atomic 0600 writes
+app-config.workspace = true
 
 # Error handling
 anyhow.workspace = true
@@ -53,9 +57,6 @@ schemars = "1.0"
 # URL parsing & encoding
 url = "2"
 urlencoding = "2.1"
-
-# Platform directories (home dir, etc.)
-dirs = "6"
 
 # Workspace crates
 notes-core = { path = "../notes-core" }

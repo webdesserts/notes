@@ -156,13 +156,15 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             McpAction::Io { vault } => {
                 let vault = vault.to_string_lossy().to_string();
                 init_mcp_tracing();
-                run_stdio_server(Config::new(&vault)).await
+                let config = Config::load_for_vault(&vault)?;
+                run_stdio_server(config).await
             }
 
             McpAction::Up { vault, listen } => {
                 let vault = vault.to_string_lossy().to_string();
                 init_mcp_tracing();
-                run_http_server(Config::new(&vault), &listen).await
+                let config = Config::load_for_vault(&vault)?;
+                run_http_server(config, &listen).await
             }
         },
 
@@ -215,6 +217,8 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
             let vault_str = vault.to_string_lossy().to_string();
 
+            let config = Config::load_for_vault(&vault_str)?;
+
             // Spawn sync daemon as background task
             let sync_config = sync_daemon::daemon::DaemonRunConfig {
                 vault,
@@ -230,7 +234,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             });
 
             // Run MCP HTTP server on main task
-            let mcp_result = run_http_server(Config::new(&vault_str), &listen).await;
+            let mcp_result = run_http_server(config, &listen).await;
 
             // On shutdown, abort the sync daemon
             sync_handle.abort();
