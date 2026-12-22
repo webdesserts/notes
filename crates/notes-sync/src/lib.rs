@@ -225,8 +225,12 @@ impl SharedState {
 
         let graph = Arc::new(RwLock::new(graph));
 
-        // Create embedding manager and preload model + embeddings at startup
-        let embeddings = Arc::new(EmbeddingManager::new(&config.vault_path));
+        // Create embedding manager from config (with automatic fallback to Candle
+        // if `local-onnx` is selected before weights are downloaded).
+        let embeddings = Arc::new(EmbeddingManager::from_config(
+            &config.vault_path,
+            &config.embeddings,
+        ));
 
         // Spawn background task to preload embeddings
         // Server starts immediately - search will wait for model but not for preload

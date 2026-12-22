@@ -14,6 +14,8 @@
 #[cfg(not(feature = "embedded-model"))]
 mod download;
 mod manager;
+pub mod models;
+pub mod onnx;
 mod persist;
 pub mod provider;
 
