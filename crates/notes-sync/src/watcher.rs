@@ -156,37 +156,14 @@ async fn process_events(
 
             match event.kind {
                 DebouncedEventKind::Any => {
-                    if path.exists() {
-                        // Check mtime BEFORE processing to avoid infinite loops
-                        let current_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-
-                        let cached_mtime = mtime_cache.get(path).copied();
-
-                        if current_mtime.is_some() && current_mtime == cached_mtime {
-                            tracing::trace!("Skipping {} - mtime unchanged", path.display());
-                            continue;
-                        }
-
-                        // Cache mtime BEFORE reading file (prevents race condition)
-                        if let Some(mtime) = current_mtime {
-                            mtime_cache.insert(path.clone(), mtime);
-                        }
-
-                        // Now process the file
-                        tracing::trace!("Processing {} - mtime changed", path.display());
-                        if let Err(e) = update_file(&relative_path_str, path, &graph).await {
-                            tracing::warn!("Failed to update index for {}: {}", path.display(), e);
-                        }
-                        index_worker.enqueue_upsert(&relative_path_str);
-                        tracing::debug!("Enqueued search index upsert for: {}", relative_path_str);
-                    } else {
-                        // File was deleted or renamed away - clean up cache entry
-                        mtime_cache.remove(path);
-
-                        remove_file(&relative_path_str, path, &graph).await;
-                        index_worker.enqueue_delete(&relative_path_str);
-                        tracing::debug!("Enqueued search index delete for: {}", relative_path_str);
-                    }
+                    process_watcher_path(
+                        path,
+                        &relative_path_str,
+                        &graph,
+                        &index_worker,
+                        &mut mtime_cache,
+                    )
+                    .await;
                     // Note: Read whitelist is NOT invalidated here. Staleness is detected
                     // at write-time via content hash comparison. This handles self-edits
                     // correctly (client's own writes don't block subsequent writes).
@@ -198,6 +175,63 @@ async fn process_events(
                     // Handle any future event kinds
                 }
             }
+        }
+    }
+}
+
+/// Process a single debounced vault-relative markdown path using async
+/// `symlink_metadata` (never following symlinks and never blocking Tokio
+/// worker threads). Regular files are upserted; `NotFound` triggers delete;
+/// symlinks and directories (e.g. `dir.md/`) are ignored.
+async fn process_watcher_path(
+    path: &Path,
+    relative_path_str: &str,
+    graph: &Arc<RwLock<GraphIndex>>,
+    index_worker: &IndexWorkerHandle,
+    mtime_cache: &mut HashMap<PathBuf, SystemTime>,
+) {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(meta) if meta.file_type().is_file() => {
+            // Check mtime BEFORE processing to avoid infinite loops
+            let current_mtime = meta.modified().ok();
+            let cached_mtime = mtime_cache.get(path).copied();
+
+            if current_mtime.is_some() && current_mtime == cached_mtime {
+                tracing::trace!("Skipping {} - mtime unchanged", path.display());
+                return;
+            }
+
+            // Cache mtime BEFORE reading file (prevents race condition)
+            if let Some(mtime) = current_mtime {
+                mtime_cache.insert(path.to_path_buf(), mtime);
+            }
+
+            // Now process the file
+            tracing::trace!("Processing {} - mtime changed", path.display());
+            if let Err(e) = update_file(relative_path_str, path, graph).await {
+                tracing::warn!("Failed to update index for {}: {}", path.display(), e);
+            }
+            index_worker.enqueue_upsert(relative_path_str);
+            tracing::debug!("Enqueued search index upsert for: {}", relative_path_str);
+        }
+        Ok(_) => {
+            // Ignore symlinks (preventing outside-vault escapes) and directories
+            // such as `dir.md/`.
+            tracing::debug!(
+                "Ignoring non-regular-file path in watcher: {}",
+                path.display()
+            );
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // File was deleted or renamed away - clean up cache entry
+            mtime_cache.remove(path);
+
+            remove_file(relative_path_str, path, graph).await;
+            index_worker.enqueue_delete(relative_path_str);
+            tracing::debug!("Enqueued search index delete for: {}", relative_path_str);
+        }
+        Err(e) => {
+            tracing::warn!("Failed to stat {} in watcher: {}", path.display(), e);
         }
     }
 }
@@ -420,6 +454,57 @@ mod tests {
         }
         assert!(saw_deleted, "watcher must propagate delete to IndexWorker");
         assert!(graph.read().await.get_forward_links("note.md").is_none());
+
+        worker.shutdown().await;
+    }
+
+    /// Blocker 3 regression: `process_watcher_path` uses async `symlink_metadata`
+    /// and ignores symlinks pointing to outside `.md` files as well as
+    /// directories named `dir.md/` (never indexing either into GraphIndex or SQLite).
+    #[tokio::test]
+    async fn test_watcher_ignores_symlinks_and_md_directories() {
+        let temp_dir = TempDir::new().unwrap();
+        let vault = temp_dir.path().join("vault");
+        let index_dir = temp_dir.path().join("index");
+        let outside = temp_dir.path().join("outside_secret.md");
+        fs::create_dir_all(vault.join("dir.md")).unwrap();
+        fs::write(&outside, "# Secret\n\nLinks to [[OutsideTarget]].\n").unwrap();
+        let symlink_path = vault.join("escape.md");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &symlink_path).unwrap();
+
+        let graph = Arc::new(RwLock::new(GraphIndex::new()));
+        let (index, worker) = spawn_test_worker(&vault, &index_dir).await;
+        let mut mtime_cache = HashMap::new();
+
+        #[cfg(unix)]
+        process_watcher_path(&symlink_path, "escape.md", &graph, &worker, &mut mtime_cache).await;
+        process_watcher_path(
+            &vault.join("dir.md"),
+            "dir.md",
+            &graph,
+            &worker,
+            &mut mtime_cache,
+        )
+        .await;
+        worker.flush().await;
+
+        {
+            let g = graph.read().await;
+            assert!(
+                g.get_forward_links("escape.md").is_none(),
+                "symlink to outside .md must never be indexed into GraphIndex"
+            );
+            assert!(
+                g.get_forward_links("dir.md").is_none(),
+                "dir.md/ directory must never be indexed into GraphIndex"
+            );
+        }
+        let stats = index.list_note_stats().await.unwrap();
+        assert!(
+            stats.is_empty(),
+            "symlink and dir.md/ must never be indexed into SQLite; got {stats:?}"
+        );
 
         worker.shutdown().await;
     }

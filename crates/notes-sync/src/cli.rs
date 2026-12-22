@@ -436,8 +436,34 @@ fn resolve_control_base_url() -> String {
     }
 }
 
+fn ensure_loopback_control_url(control_base_url: &str) -> Result<(), String> {
+    let url = reqwest::Url::parse(control_base_url)
+        .map_err(|e| format!("Invalid control URL '{control_base_url}': {e}"))?;
+    let is_loopback = match url.host_str() {
+        Some(host) if host.eq_ignore_ascii_case("localhost") => true,
+        Some(host) => {
+            let unbracketed = host
+                .strip_prefix('[')
+                .and_then(|h| h.strip_suffix(']'))
+                .unwrap_or(host);
+            unbracketed
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+        }
+        None => false,
+    };
+    if !is_loopback {
+        return Err(format!(
+            "Refusing to send admin token to non-loopback control URL '{control_base_url}'. \
+             Set NOTES_CONTROL_LISTEN to a loopback address (127.0.0.1, ::1, or localhost)."
+        ));
+    }
+    Ok(())
+}
+
 fn canonical_vault_path(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    let expanded = notes_core::runtime::expand_tilde(&path.to_string_lossy());
+    std::fs::canonicalize(&expanded).unwrap_or(expanded)
 }
 
 /// Probe `:8082/status` and return the daemon payload ONLY when the daemon is
@@ -492,40 +518,61 @@ async fn trigger_index_rebuild(
     if probe_matching_daemon(control_base_url, &config.vault_path)
         .await
         .is_some()
-        && let Some(token_path) = admin_token_path
-        && let Ok(raw_token) = std::fs::read_to_string(token_path)
     {
+        ensure_loopback_control_url(control_base_url)?;
+
+        let token_path = admin_token_path.ok_or_else(|| {
+            "A live daemon is serving this vault, but no admin.token path could be resolved; \
+             refusing offline index rebuild to prevent split-brain."
+                .to_string()
+        })?;
+        let raw_token = tokio::fs::read_to_string(token_path)
+            .await
+            .map_err(|err| {
+                format!(
+                    "A live daemon is serving this vault, but admin token at '{}' could not be \
+                     read ({err}); refusing offline index rebuild to prevent split-brain.",
+                    token_path.display()
+                )
+            })?;
         let token = raw_token.trim();
-        if !token.is_empty() {
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(300))
-                .build()?;
-            let url = format!("{}/index/rebuild", control_base_url.trim_end_matches('/'));
-            let resp = client
-                .post(&url)
-                .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
-                .send()
-                .await?;
-            let status = resp.status();
-            let body = resp.text().await?;
-            let payload: Option<DaemonRebuildPayload> = serde_json::from_str(&body).ok();
-            match (status.is_success(), payload) {
-                (
-                    true,
-                    Some(DaemonRebuildPayload {
-                        ok: true,
-                        index: Some(index),
-                        ..
-                    }),
-                ) => return Ok(IndexRebuildReport::Daemon(index)),
-                (_, payload) => {
-                    let err_detail = payload
-                        .and_then(|p| p.error)
-                        .unwrap_or_else(|| format!("HTTP {status}: {body}"));
-                    return Err(format!("Daemon index rebuild failed: {err_detail}").into());
-                }
-            }
+        if token.is_empty() {
+            return Err(format!(
+                "A live daemon is serving this vault, but admin token at '{}' is empty; \
+                 refusing offline index rebuild to prevent split-brain.",
+                token_path.display()
+            )
+            .into());
         }
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(300))
+            .build()?;
+        let url = format!("{}/index/rebuild", control_base_url.trim_end_matches('/'));
+        let resp = client
+            .post(&url)
+            .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
+            .send()
+            .await?;
+        let status = resp.status();
+        let body = resp.text().await?;
+        let payload: Option<DaemonRebuildPayload> = serde_json::from_str(&body).ok();
+        return match (status.is_success(), payload) {
+            (
+                true,
+                Some(DaemonRebuildPayload {
+                    ok: true,
+                    index: Some(index),
+                    ..
+                }),
+            ) => Ok(IndexRebuildReport::Daemon(index)),
+            (_, payload) => {
+                let err_detail = payload
+                    .and_then(|p| p.error)
+                    .unwrap_or_else(|| format!("HTTP {status}: {body}"));
+                Err(format!("Daemon index rebuild failed: {err_detail}").into())
+            }
+        };
     }
 
     // Offline local DB generation rebuild fallback.
@@ -907,6 +954,114 @@ mod tests {
             }
             other => panic!("expected local SQLite stats for mismatched vault, got {other:?}"),
         }
+
+        server_task.abort();
+    }
+
+    /// Blocker 4 + Cleanup #6 regression:
+    /// 1. `canonical_vault_path` expands `~` so daemon-reported `~/...` matches
+    ///    canonical `/Users/...` (and vice versa).
+    /// 2. When a matching live daemon is running, `trigger_index_rebuild` MUST
+    ///    refuse (naming `token_path`) instead of silently falling back to an
+    ///    offline generation swap when `admin.token` is missing or empty.
+    /// 3. `ensure_loopback_control_url` rejects non-loopback control URLs.
+    #[tokio::test]
+    async fn cli_refuses_offline_fallback_on_live_daemon_and_expands_tilde() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let vault = tmp.path().join("vault");
+        let index_dir = tmp.path().join("index");
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::write(vault.join("note.md"), "# Note\n\nBody.\n").unwrap();
+
+        // 1. Tilde expansion matches `$HOME` canonical path.
+        if let Some(home) = std::env::home_dir() {
+            assert_eq!(
+                canonical_vault_path(Path::new("~")),
+                canonical_vault_path(&home)
+            );
+            assert_eq!(
+                canonical_vault_path(Path::new("~/nonexistent-vault-check")),
+                home.join("nonexistent-vault-check")
+            );
+        }
+
+        // 2. Loopback guard accepts loopback and rejects remote hosts.
+        assert!(ensure_loopback_control_url("http://127.0.0.1:8082").is_ok());
+        assert!(ensure_loopback_control_url("http://localhost:8082").is_ok());
+        assert!(ensure_loopback_control_url("http://[::1]:8082").is_ok());
+        assert!(ensure_loopback_control_url("http://192.168.1.50:8082").is_err());
+        assert!(ensure_loopback_control_url("http://example.com:8082").is_err());
+
+        // 3. Spin up a mock daemon reporting `vault` as active.
+        let daemon_vault = vault.clone();
+        let app = axum::Router::new().route(
+            "/status",
+            axum::routing::get(move || {
+                let v = daemon_vault.clone();
+                async move {
+                    axum::Json(serde_json::json!({
+                        "daemon_running": true,
+                        "vault_path": v,
+                        "index": {
+                            "state": "idle",
+                            "indexed_notes": 1,
+                            "indexed_chunks": 1,
+                            "pending_jobs": 0,
+                            "provider": "mock-daemon",
+                            "model_id": "mock",
+                            "last_error": null
+                        }
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = Config {
+            vault_path: vault.clone(),
+            vault_name: "vault".to_string(),
+            embeddings: crate::EmbeddingConfig {
+                provider: crate::EmbeddingProviderKind::Disabled,
+                ..crate::EmbeddingConfig::default()
+            },
+            search: crate::SearchConfig::default(),
+        };
+
+        // Missing admin.token -> error naming token_path, NO offline DB created.
+        let missing_token = tmp.path().join("missing-admin.token");
+        let err = trigger_index_rebuild(&cfg, &base_url, Some(&missing_token), &index_dir)
+            .await
+            .expect_err("must refuse offline rebuild when live daemon is running and token is missing");
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains(&missing_token.display().to_string()),
+            "error must name missing token_path; got: {err_msg}"
+        );
+        assert!(
+            !index_dir.exists(),
+            "must NOT create offline SQLite index when refusing split-brain"
+        );
+
+        // Empty admin.token -> error naming token_path, NO offline DB created.
+        let empty_token = tmp.path().join("empty-admin.token");
+        std::fs::write(&empty_token, "   \n").unwrap();
+        let err = trigger_index_rebuild(&cfg, &base_url, Some(&empty_token), &index_dir)
+            .await
+            .expect_err("must refuse offline rebuild when live daemon is running and token is empty");
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains(&empty_token.display().to_string()),
+            "error must name empty token_path; got: {err_msg}"
+        );
+        assert!(
+            !index_dir.exists(),
+            "must NOT create offline SQLite index when refusing split-brain"
+        );
 
         server_task.abort();
     }

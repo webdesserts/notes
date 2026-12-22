@@ -167,19 +167,21 @@ pub async fn execute_with_outcome<S: Storage>(
             .get_forward_links(&from_path)
             .cloned()
             .unwrap_or_default();
-        g.remove_note(&from_name, Path::new(&from_path));
-        if let Some(content) = read_content {
-            g.update_note_content(&to_normalized.name, PathBuf::from(&to_path), &content);
-        } else {
-            g.update_note(&to_normalized.name, PathBuf::from(&to_path), fallback_links);
-        }
-        for (path, content) in &rewritten {
-            let name = Path::new(path)
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_default();
-            g.update_note_content(&name, PathBuf::from(path), content);
-        }
+        g.apply_batch(|batch| {
+            batch.remove_note(&from_name, Path::new(&from_path));
+            if let Some(content) = read_content {
+                batch.update_note_content(&to_normalized.name, PathBuf::from(&to_path), &content);
+            } else {
+                batch.update_note(&to_normalized.name, PathBuf::from(&to_path), fallback_links);
+            }
+            for (path, content) in &rewritten {
+                let name = Path::new(path)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                batch.update_note_content(&name, PathBuf::from(path), content);
+            }
+        });
     }
 
     // Build response

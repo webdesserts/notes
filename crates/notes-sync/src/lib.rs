@@ -243,13 +243,54 @@ pub fn resolve_default_vault_index_dir(vault_path: &Path) -> PathBuf {
     }
 }
 
+fn resolve_backups_dir_for_index_dir(index_dir: &Path) -> PathBuf {
+    if let Some(parent) = index_dir.parent() {
+        if parent.file_name().and_then(|n| n.to_str()) == Some("indexes")
+            && let Some(state_root) = parent.parent()
+        {
+            return state_root.join("backups");
+        }
+        return parent.join("backups");
+    }
+    index_dir.join("backups")
+}
+
 fn open_vault_index_store_in(
     index_dir: &Path,
     vault_path: &Path,
     embeddings: &EmbeddingManager,
 ) -> Result<IndexStore, index::IndexError> {
+    // Archive legacy `<vault>/.obsidian/.embeddings-cache.json` (rename, never delete)
+    // before opening the SQLite store or initializing embeddings.
+    let backups_dir = resolve_backups_dir_for_index_dir(index_dir);
+    match index::archive_legacy_json_cache(vault_path, &backups_dir) {
+        Ok(archived) if !archived.is_empty() => {
+            tracing::info!(
+                count = archived.len(),
+                backups_dir = %backups_dir.display(),
+                "Archived legacy JSON embedding cache(s)"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                backups_dir = %backups_dir.display(),
+                "Failed to archive legacy JSON embedding cache; continuing startup"
+            );
+        }
+    }
+
     let meta = build_expected_index_meta(vault_path, embeddings);
-    IndexStore::open(index_dir, &meta)
+    if embeddings.provider().model_fingerprint().is_none() {
+        // Provider is not yet initialized (e.g. lazy ONNX/Candle): reuse any
+        // structurally valid active v2 generation intact so warm restarts and
+        // concurrent processes never clobber `current` before `IndexWorker`
+        // performs the authoritative post-init compatibility check.
+        IndexStore::open_existing_or_create(index_dir, &meta)
+    } else {
+        IndexStore::open(index_dir, &meta)
+    }
 }
 
 impl SharedState {
@@ -496,17 +537,23 @@ impl MemoryServer {
         &self,
         params: Parameters<UpdateFrontmatterParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let result = {
+        let (uri, exists) = {
             let graph = self.graph().read().await;
-            tools::update_frontmatter::execute(
-                self.storage(),
-                &graph,
-                &params.0.note,
-                params.0.updates,
-                &params.0.content_hash,
-            )
-            .await
-        }?;
+            tools::common::resolve_note_uri(self.storage(), &graph, &params.0.note)
+                .await
+                .map_err(|e| {
+                    ErrorData::internal_error(format!("Failed to resolve note: {}", e), None)
+                })?
+        };
+        let result = tools::update_frontmatter::execute_resolved(
+            self.storage(),
+            &params.0.note,
+            uri,
+            exists,
+            params.0.updates,
+            &params.0.content_hash,
+        )
+        .await?;
         if let Some(rel_path) = extract_json_path(&result) {
             self.sync_graph_and_enqueue_upsert(&rel_path).await;
         }
@@ -593,19 +640,25 @@ impl MemoryServer {
         &self,
         params: Parameters<WriteNoteParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let result = {
+        let (uri, exists) = {
             let graph = self.graph().read().await;
-            tools::write_note::execute_scoped(
-                &self.config().vault_path,
-                self.storage(),
-                &graph,
-                &params.0.note,
-                &params.0.content,
-                params.0.content_hash.as_deref(),
-                params.0.section.as_deref(),
-            )
-            .await
-        }?;
+            tools::common::resolve_note_uri(self.storage(), &graph, &params.0.note)
+                .await
+                .map_err(|e| {
+                    ErrorData::internal_error(format!("Failed to resolve note: {}", e), None)
+                })?
+        };
+        let result = tools::write_note::execute_scoped_resolved(
+            &self.config().vault_path,
+            self.storage(),
+            &params.0.note,
+            uri,
+            exists,
+            &params.0.content,
+            params.0.content_hash.as_deref(),
+            params.0.section.as_deref(),
+        )
+        .await?;
         if let Some(rel_path) = extract_json_path(&result) {
             self.sync_graph_and_enqueue_upsert(&rel_path).await;
         }
@@ -630,19 +683,25 @@ impl MemoryServer {
             .collect();
         let dry_run = params.0.dry_run;
 
-        let result = {
+        let (uri, exists) = {
             let graph = self.graph().read().await;
-            tools::replace_in_note::execute(
-                &self.config().vault_path,
-                self.storage(),
-                &graph,
-                &params.0.note,
-                edits,
-                params.0.section.as_deref(),
-                dry_run,
-            )
-            .await
-        }?;
+            tools::common::resolve_note_uri(self.storage(), &graph, &params.0.note)
+                .await
+                .map_err(|e| {
+                    ErrorData::internal_error(format!("Failed to resolve note: {}", e), None)
+                })?
+        };
+        let result = tools::replace_in_note::execute_resolved(
+            &self.config().vault_path,
+            self.storage(),
+            &params.0.note,
+            uri,
+            exists,
+            edits,
+            params.0.section.as_deref(),
+            dry_run,
+        )
+        .await?;
         // Dry runs preview edits without writing to disk: skip graph and index updates.
         if !dry_run && let Some(rel_path) = extract_json_path(&result) {
             self.sync_graph_and_enqueue_upsert(&rel_path).await;
@@ -814,9 +873,13 @@ pub async fn serve_http_with_state(
         .merge(health_router())
         .nest_service("/mcp", service);
 
-    let addr: std::net::SocketAddr = listen
-        .parse()
-        .map_err(|e| format!("Invalid listen address '{}': {}", listen, e))?;
+    let addr: std::net::SocketAddr = match listen.parse() {
+        Ok(addr) => addr,
+        Err(e) => {
+            shared_arc.shutdown().await;
+            return Err(format!("Invalid listen address '{}': {}", listen, e).into());
+        }
+    };
 
     if addr.ip().is_unspecified() {
         tracing::info!(
@@ -825,9 +888,13 @@ pub async fn serve_http_with_state(
         );
     }
 
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| format!("Failed to bind to {} - {}", listen, e))?;
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            shared_arc.shutdown().await;
+            return Err(format!("Failed to bind to {} - {}", listen, e).into());
+        }
+    };
 
     tracing::info!(
         "Obsidian Memory MCP server started (HTTP) at http://{}/mcp",
@@ -1623,5 +1690,63 @@ mod tests {
         assert!(gone, "delete_note must remove note from search index within <1s");
 
         server.shared.shutdown().await;
+    }
+
+    /// Blocker 2 regression: `SharedState` startup archives legacy JSON embedding
+    /// caches under `<vault>/.obsidian/` (e.g. `memory-embedding-cache-v1.json`
+    /// and `.embeddings-cache.json`) into `<state_dir>/backups/` via rename
+    /// (never deleting them).
+    #[tokio::test]
+    async fn shared_state_startup_archives_legacy_json_cache_into_backups() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let vault = tmp.path().join("vault");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(vault.join(".obsidian")).unwrap();
+        let v1_path = vault.join(".obsidian").join("memory-embedding-cache-v1.json");
+        let dot_path = vault.join(".obsidian").join(".embeddings-cache.json");
+        let legacy_payload = r#"{"version":1,"entries":{"note.md":[0.1,0.2]}}"#;
+        std::fs::write(&v1_path, legacy_payload).unwrap();
+        std::fs::write(&dot_path, legacy_payload).unwrap();
+
+        let index_dir = crate::index::vault_index_dir(&state_dir, &vault);
+        let config = crate::Config {
+            vault_path: vault.clone(),
+            vault_name: "legacy-upgrade-vault".to_string(),
+            embeddings: crate::EmbeddingConfig {
+                provider: crate::EmbeddingProviderKind::Disabled,
+                ..crate::EmbeddingConfig::default()
+            },
+            search: crate::SearchConfig::default(),
+        };
+
+        let shared = crate::SharedState::new_with_index_dir(config, index_dir)
+            .await
+            .unwrap();
+        shared.index.wait_for_indexing().await;
+
+        assert!(
+            !v1_path.exists(),
+            "legacy memory-embedding-cache-v1.json must be moved out of .obsidian/ on startup"
+        );
+        assert!(
+            !dot_path.exists(),
+            "legacy .embeddings-cache.json must be moved out of .obsidian/ on startup"
+        );
+        let backups_dir = state_dir.join("backups");
+        assert!(
+            backups_dir.is_dir(),
+            "backups directory must be created under <state_dir>/backups"
+        );
+        let archived_files: Vec<_> = std::fs::read_dir(&backups_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(archived_files.len(), 2);
+        for entry in archived_files {
+            let archived_contents = std::fs::read_to_string(entry.path()).unwrap();
+            assert_eq!(archived_contents, legacy_payload);
+        }
+
+        shared.shutdown().await;
     }
 }

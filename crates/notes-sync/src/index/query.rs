@@ -785,6 +785,26 @@ impl IndexHandle {
         })?
     }
 
+    /// Refresh `(mtime_ns, size_bytes)` for `content_hash`-matched notes off
+    /// the Tokio async worker thread without invalidating cached vectors.
+    pub async fn refresh_note_stats_batch(
+        &self,
+        updates: Vec<(String, i64, u64)>,
+    ) -> Result<usize, IndexError> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.store.refresh_note_stats_batch(&updates)
+        })
+        .await
+        .map_err(|e| IndexError::TaskJoin {
+            reason: format!("refresh_note_stats_batch task failed: {e}"),
+        })?
+    }
+
     /// Upsert a batch of notes off the Tokio async worker thread and invalidate
     /// the cached chunk matrix if at least one note was written.
     pub async fn upsert_notes_batch(&self, notes: Vec<NoteIndexInput>) -> Result<usize, IndexError> {

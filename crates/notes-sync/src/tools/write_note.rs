@@ -128,6 +128,13 @@ pub async fn execute<S: Storage>(
 ///   used to be shared with `edit_note`/`replace_in_note`'s own
 ///   section-scoped edits before both retired that capability in favor of
 ///   this tool.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "convenience wrapper used by unit tests; MemoryServer resolves URI before calling execute_scoped_resolved"
+    )
+)]
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_scoped<S: Storage>(
     _vault_path: &Path,
@@ -141,7 +148,32 @@ pub async fn execute_scoped<S: Storage>(
     let (uri, exists) = resolve_note_uri(storage, graph, note)
         .await
         .map_err(|e| ErrorData::internal_error(format!("Failed to resolve note: {}", e), None))?;
+    execute_scoped_resolved(
+        _vault_path,
+        storage,
+        note,
+        uri,
+        exists,
+        content,
+        content_hash,
+        section,
+    )
+    .await
+}
 
+/// Execute `WriteNote` after the caller has already resolved `(uri, exists)`
+/// and dropped any `GraphIndex` read lock.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_scoped_resolved<S: Storage>(
+    _vault_path: &Path,
+    storage: &S,
+    note: &str,
+    uri: String,
+    exists: bool,
+    content: &str,
+    content_hash: Option<&str>,
+    section: Option<&str>,
+) -> Result<CallToolResult, ErrorData> {
     let Some(section_path) = section else {
         // Whole-note write - this is exactly today's logic, reached either
         // via execute()'s wrapper or directly via execute_scoped(.., None).

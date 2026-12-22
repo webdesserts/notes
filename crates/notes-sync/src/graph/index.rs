@@ -150,6 +150,16 @@ impl GraphIndex {
         self.snapshot = Arc::new(GraphSnapshot::from_notes(self.generation, &inputs));
     }
 
+    /// Apply multiple graph mutations and rebuild the immutable [`GraphSnapshot`]
+    /// exactly once at the end (avoiding O(M * N) repeated CSR rebuilds on hub renames).
+    pub fn apply_batch(&mut self, f: impl FnOnce(&mut GraphBatch<'_>)) {
+        {
+            let mut batch = GraphBatch { index: self };
+            f(&mut batch);
+        }
+        self.rebuild_snapshot();
+    }
+
     /// Add or update a note from full Markdown `content`, populating both the
     /// legacy note-level maps and the two-tier section CSR [`GraphSnapshot`].
     #[allow(dead_code)]
@@ -212,20 +222,36 @@ impl GraphIndex {
     ///
     /// This removes any existing links for the note and replaces them with the new set.
     /// The path should be relative to the vault root (e.g., "knowledge/Note.md").
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "used by unit tests; production multi-note moves use GraphBatch::update_note"
+        )
+    )]
     pub fn update_note(&mut self, note_name: &str, path: PathBuf, links: HashSet<String>) {
+        self.apply_update_note(note_name, path, links);
+        self.rebuild_snapshot();
+    }
+
+    fn apply_update_note(&mut self, note_name: &str, path: PathBuf, links: HashSet<String>) {
         let path_key = path.to_string_lossy().to_string();
         let normalized_key = normalize_vault_path(&path_key);
         let fallback_input = GraphNoteInput::from_legacy_links(normalized_key.clone(), &links);
 
         self.apply_legacy_note_links(note_name, &path_key, links);
         self.note_inputs.insert(normalized_key, fallback_input);
-        self.rebuild_snapshot();
     }
 
     /// Remove a note from the index entirely.
     ///
     /// The path should be the relative path used when the note was added.
     pub fn remove_note(&mut self, note_name: &str, path: &Path) {
+        self.apply_remove_note(note_name, path);
+        self.rebuild_snapshot();
+    }
+
+    fn apply_remove_note(&mut self, note_name: &str, path: &Path) {
         let path_key = path.to_string_lossy().to_string();
         let normalized_key = normalize_vault_path(&path_key);
 
@@ -252,7 +278,6 @@ impl GraphIndex {
         }
 
         self.note_inputs.remove(&normalized_key);
-        self.rebuild_snapshot();
     }
 
     /// Get forward links for a note by path (notes this note links TO).
@@ -337,6 +362,32 @@ impl GraphIndex {
                     .map(String::from)
             })
             .collect()
+    }
+}
+
+/// Scoped mutation handle passed to [`GraphIndex::apply_batch`].
+///
+/// Mutations applied through this handle defer CSR [`GraphSnapshot`]
+/// reconstruction until `apply_batch` completes, so multi-note updates
+/// (such as `move_note` with backlink rewrites) rebuild the snapshot once.
+pub struct GraphBatch<'a> {
+    index: &'a mut GraphIndex,
+}
+
+impl GraphBatch<'_> {
+    /// Remove a note from the graph without rebuilding the CSR snapshot yet.
+    pub fn remove_note(&mut self, note_name: &str, path: &Path) {
+        self.index.apply_remove_note(note_name, path);
+    }
+
+    /// Add or update a note from full Markdown content without rebuilding the CSR snapshot yet.
+    pub fn update_note_content(&mut self, note_name: &str, path: PathBuf, content: &str) {
+        self.index.apply_note_content(note_name, path, content);
+    }
+
+    /// Add or update a note's legacy link set without rebuilding the CSR snapshot yet.
+    pub fn update_note(&mut self, note_name: &str, path: PathBuf, links: HashSet<String>) {
+        self.index.apply_update_note(note_name, path, links);
     }
 }
 

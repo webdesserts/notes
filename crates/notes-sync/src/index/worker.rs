@@ -116,20 +116,23 @@ pub struct IndexWorkerHandle {
 
 impl IndexWorkerHandle {
     /// Enqueue a vault-relative markdown path for debounced re-indexing.
+    ///
+    /// Rejects hidden dot-prefixed paths (`.obsidian/`, `.trash/`) and traversal
+    /// or absolute paths (`..`, leading `/`).
     pub fn enqueue_upsert(&self, rel_path: impl Into<String>) {
-        let normalized = normalize_vault_path(&rel_path.into());
-        if normalized.is_empty() {
+        let Some(normalized) = sanitize_indexable_rel_path(&rel_path.into()) else {
             return;
-        }
+        };
         let _ = self.tx.send(WorkerCommand::Upsert(normalized));
     }
 
     /// Enqueue a vault-relative markdown path for debounced deletion from SQLite.
+    ///
+    /// Rejects hidden dot-prefixed paths and traversal/absolute paths.
     pub fn enqueue_delete(&self, rel_path: impl Into<String>) {
-        let normalized = normalize_vault_path(&rel_path.into());
-        if normalized.is_empty() {
+        let Some(normalized) = sanitize_indexable_rel_path(&rel_path.into()) else {
             return;
-        }
+        };
         let _ = self.tx.send(WorkerCommand::Delete(normalized));
     }
 
@@ -389,6 +392,44 @@ impl IndexWorker {
         let _ = self.done_tx.send(true);
     }
 
+    /// Ensure the active `IndexStore` generation matches the post-init
+    /// embedding provider metadata. If mismatched, rebuilds a fresh generation
+    /// atomically and returns `Ok(true)` (indicating the full vault was just
+    /// re-indexed); returns `Ok(false)` when already compatible.
+    async fn ensure_post_init_meta_compatible(&self) -> Result<bool, String> {
+        let expected_meta = build_expected_index_meta(&self.vault_path, &self.embeddings);
+        let current_meta = self
+            .index
+            .meta()
+            .await
+            .map_err(|err| format!("failed to inspect active index metadata: {err}"))?;
+        if current_meta.is_compatible_with(&expected_meta) {
+            return Ok(false);
+        }
+        tracing::info!(
+            old_dim = current_meta.dim,
+            new_dim = expected_meta.dim,
+            old_fp = %current_meta.model_fingerprint,
+            new_fp = %expected_meta.model_fingerprint,
+            "Post-init embedding metadata mismatch; rebuilding fresh index generation"
+        );
+        self.update_status(|s| {
+            s.state = IndexState::Rebuilding;
+            s.provider = expected_meta.provider_id.clone();
+            s.model_id = expected_meta.model_id.clone();
+        });
+        rebuild_generation_into_store(
+            &self.vault_path,
+            &self.index,
+            &self.embeddings,
+            expected_meta,
+            &self.config,
+            &self.cancel,
+        )
+        .await?;
+        Ok(true)
+    }
+
     async fn run_startup_reconcile(&self, _startup_guard: OwnedMutexGuard<()>) {
         self.update_status(|s| {
             s.state = IndexState::Reconciling;
@@ -412,59 +453,25 @@ impl IndexWorker {
                 return;
             }
 
-            let expected_meta = build_expected_index_meta(&self.vault_path, &self.embeddings);
-            match self.index.meta().await {
-                Ok(current_meta) if !current_meta.is_compatible_with(&expected_meta) => {
-                    tracing::info!(
-                        old_dim = current_meta.dim,
-                        new_dim = expected_meta.dim,
-                        old_fp = %current_meta.model_fingerprint,
-                        new_fp = %expected_meta.model_fingerprint,
-                        "Post-init embedding metadata mismatch; rebuilding fresh index generation"
-                    );
+            match self.ensure_post_init_meta_compatible().await {
+                Ok(true) => {
+                    self.refresh_counts().await;
                     self.update_status(|s| {
-                        s.state = IndexState::Rebuilding;
-                        s.provider = expected_meta.provider_id.clone();
-                        s.model_id = expected_meta.model_id.clone();
+                        s.state = self.resting_state();
+                        s.last_error = None;
                     });
-                    match rebuild_generation_into_store(
-                        &self.vault_path,
-                        &self.index,
-                        &self.embeddings,
-                        expected_meta,
-                        &self.config,
-                        &self.cancel,
-                    )
-                    .await
-                    {
-                        Ok(_) => {
-                            self.refresh_counts().await;
-                            self.update_status(|s| {
-                                s.state = self.resting_state();
-                                s.last_error = None;
-                            });
-                        }
-                        Err(err) => {
-                            if !self.cancel.is_cancelled() {
-                                tracing::warn!(error = %err, "Post-init index generation rebuild failed");
-                                self.refresh_counts().await;
-                                self.update_status(|s| {
-                                    s.state = IndexState::Error;
-                                    s.last_error = Some(err);
-                                });
-                            }
-                        }
-                    }
                     return;
                 }
-                Ok(_) => {}
+                Ok(false) => {}
                 Err(err) => {
-                    let msg = format!("failed to inspect active index metadata: {err}");
-                    tracing::warn!("{msg}");
-                    self.update_status(|s| {
-                        s.state = IndexState::Error;
-                        s.last_error = Some(msg);
-                    });
+                    if !self.cancel.is_cancelled() {
+                        tracing::warn!(error = %err, "Post-init index metadata check/rebuild failed");
+                        self.refresh_counts().await;
+                        self.update_status(|s| {
+                            s.state = IndexState::Error;
+                            s.last_error = Some(err);
+                        });
+                    }
                     return;
                 }
             }
@@ -544,6 +551,7 @@ impl IndexWorker {
         let embeddings_enabled = self.embeddings.is_enabled();
         let batch_cap = self.config.upsert_batch_size.max(1);
         let mut batch: Vec<NoteIndexInput> = Vec::with_capacity(batch_cap);
+        let mut stat_refreshes: Vec<(String, i64, u64)> = Vec::new();
         let mut skipped_unchanged = 0usize;
         let mut indexed_notes = 0usize;
         let mut entered_indexing = false;
@@ -570,10 +578,21 @@ impl IndexWorker {
             let prepared = prepare_note_for_indexing(&entry.rel_path, &content);
 
             // Second-level content_hash check: if mtime changed (e.g. git touch/sync)
-            // but content bytes are identical, skip re-embedding!
+            // but content bytes are identical, skip re-embedding and refresh stored
+            // `(mtime_ns, size_bytes)` so subsequent restarts take the fast stat path.
             if let Some(existing) = existing_stats.get(&prepared.normalized_path)
                 && existing.content_hash == prepared.content_hash
             {
+                if entry.mtime_ns != 0
+                    && (existing.mtime_ns != entry.mtime_ns
+                        || existing.size_bytes != entry.size_bytes)
+                {
+                    stat_refreshes.push((
+                        prepared.normalized_path.clone(),
+                        entry.mtime_ns,
+                        entry.size_bytes,
+                    ));
+                }
                 skipped_unchanged += 1;
                 continue;
             }
@@ -632,6 +651,15 @@ impl IndexWorker {
             }
         }
 
+        if !stat_refreshes.is_empty()
+            && let Err(err) = self.index.refresh_note_stats_batch(stat_refreshes).await
+        {
+            tracing::warn!(
+                error = %err,
+                "Failed to refresh mtime_ns for content-hash-matched notes"
+            );
+        }
+
         self.refresh_counts().await;
         if let Some(err) = fatal_error {
             self.update_status(|s| {
@@ -681,14 +709,30 @@ impl IndexWorker {
         }
 
         let mut fatal_error: Option<String> = None;
+        let mut rebuilt_full_generation = false;
 
         if !upsert_paths.is_empty() && !self.cancel.is_cancelled() {
             let embeddings_enabled = self.embeddings.is_enabled();
-            if embeddings_enabled && let Err(err) = self.embeddings.initialize().await {
-                fatal_error = Some(format!("embedding initialization failed: {err}"));
+            if embeddings_enabled {
+                if let Err(err) = self.embeddings.initialize().await {
+                    fatal_error = Some(format!("embedding initialization failed: {err}"));
+                } else {
+                    // If startup initialization had failed earlier, ensure the active
+                    // generation's metadata/dim matches the newly initialized provider
+                    // before writing any incremental vectors.
+                    match self.ensure_post_init_meta_compatible().await {
+                        Ok(true) => {
+                            rebuilt_full_generation = true;
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            fatal_error = Some(err);
+                        }
+                    }
+                }
             }
 
-            if fatal_error.is_none() {
+            if fatal_error.is_none() && !rebuilt_full_generation && !self.cancel.is_cancelled() {
                 let existing_stats: HashMap<String, StoredNoteStat> = self
                     .index
                     .list_note_stats()
@@ -707,7 +751,35 @@ impl IndexWorker {
                     if self.cancel.is_cancelled() {
                         break;
                     }
+                    let Some(rel_path) = sanitize_indexable_rel_path(&rel_path) else {
+                        continue;
+                    };
                     let full_path = self.vault_path.join(&rel_path);
+                    let meta = match tokio::fs::symlink_metadata(&full_path).await {
+                        Ok(m) if m.file_type().is_file() => m,
+                        Ok(_) => {
+                            // Ignore symlinks (preventing outside-vault escapes) and
+                            // directories such as `dir.md/`.
+                            tracing::debug!(
+                                path = %rel_path,
+                                "IndexWorker ignoring non-regular-file path"
+                            );
+                            continue;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            missing_on_disk.push(rel_path);
+                            continue;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                path = %rel_path,
+                                error = %err,
+                                "IndexWorker failed to stat note for upsert"
+                            );
+                            continue;
+                        }
+                    };
+
                     let content = match tokio::fs::read_to_string(&full_path).await {
                         Ok(c) => c,
                         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -724,7 +796,7 @@ impl IndexWorker {
                         }
                     };
 
-                    let mtime_ns = read_mtime_ns(&full_path).await;
+                    let mtime_ns = metadata_mtime_ns(&meta);
                     let prepared = prepare_note_for_indexing(&rel_path, &content);
 
                     if let Some(existing) = existing_stats.get(&prepared.normalized_path)
@@ -1021,6 +1093,36 @@ pub(crate) struct VaultMarkdownFile {
     pub size_bytes: u64,
 }
 
+/// Validate and normalize a vault-relative path for indexing.
+///
+/// Rejects empty paths, absolute/root paths (`Component::RootDir` / `Prefix`),
+/// parent traversal (`Component::ParentDir`), and hidden dot-prefixed segments
+/// (e.g. `.obsidian/`, `.trash/`, `.hidden.md`).
+pub(crate) fn sanitize_indexable_rel_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for component in Path::new(trimmed).components() {
+        match component {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+            Component::Normal(name) if name.to_string_lossy().starts_with('.') => return None,
+            Component::Normal(_) | Component::CurDir => {}
+        }
+    }
+    let normalized = normalize_vault_path(trimmed);
+    if normalized.is_empty() {
+        return None;
+    }
+    if normalized
+        .split('/')
+        .any(|seg| seg == ".." || seg.starts_with('.'))
+    {
+        return None;
+    }
+    Some(normalized)
+}
+
 /// Whether any component inside a **vault-relative** path starts with `.`
 /// (e.g. `.obsidian/`, `.git/`, `.trash/`, `.hidden.md`).
 ///
@@ -1075,15 +1177,7 @@ fn walk_dir_recursive(
             }
             let rel_path = normalize_vault_path(&rel.to_string_lossy());
             let (mtime_ns, size_bytes) = match entry.metadata() {
-                Ok(meta) => {
-                    let mtime_ns = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_nanos() as i64)
-                        .unwrap_or(0);
-                    (mtime_ns, meta.len())
-                }
+                Ok(meta) => (metadata_mtime_ns(&meta), meta.len()),
                 Err(_) => (0, 0),
             };
             out.push(VaultMarkdownFile {
@@ -1097,13 +1191,11 @@ fn walk_dir_recursive(
     Ok(())
 }
 
-async fn read_mtime_ns(path: &Path) -> i64 {
-    tokio::fs::metadata(path)
-        .await
+fn metadata_mtime_ns(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
         .ok()
-        .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos() as i64)
+        .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
         .unwrap_or(0)
 }
 
@@ -1438,5 +1530,305 @@ mod tests {
         assert!(handle.meta().await.unwrap().generation > initial_gen);
 
         worker.shutdown().await;
+    }
+
+    /// Mock provider whose `model_fingerprint()` transitions `None -> Some("sha256:...")`
+    /// on `initialize()` (matching production `LocalOnnxProvider` and `CandleProvider`),
+    /// and optionally fails its first `initialize()` call.
+    struct LazyFingerprintProvider {
+        pre_dim: usize,
+        post_dim: usize,
+        post_fp: String,
+        initialized: AtomicBool,
+        fail_first_init: AtomicBool,
+        embed_calls: AtomicUsize,
+    }
+
+    impl LazyFingerprintProvider {
+        fn new(pre_dim: usize, post_dim: usize, post_fp: &str) -> Self {
+            Self {
+                pre_dim,
+                post_dim,
+                post_fp: post_fp.to_string(),
+                initialized: AtomicBool::new(false),
+                fail_first_init: AtomicBool::new(false),
+                embed_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.embed_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl EmbeddingProvider for LazyFingerprintProvider {
+        fn provider_id(&self) -> &'static str {
+            "lazy-onnx-mock"
+        }
+
+        fn model_id(&self) -> &str {
+            "lazy-model"
+        }
+
+        fn dim(&self) -> usize {
+            if self.initialized.load(Ordering::SeqCst) {
+                self.post_dim
+            } else {
+                self.pre_dim
+            }
+        }
+
+        fn max_tokens(&self) -> usize {
+            256
+        }
+
+        fn model_fingerprint(&self) -> Option<String> {
+            if self.initialized.load(Ordering::SeqCst) {
+                Some(self.post_fp.clone())
+            } else {
+                None
+            }
+        }
+
+        async fn initialize(&self) -> Result<(), EmbeddingError> {
+            if self.fail_first_init.swap(false, Ordering::SeqCst) {
+                return Err(EmbeddingError::ModelLoad(
+                    "simulated transient startup init failure".to_string(),
+                ));
+            }
+            self.initialized.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn embed_query(&self, _text: &str) -> Result<Vec<f32>, EmbeddingError> {
+            let dim = self.dim();
+            let mut v = vec![0.0f32; dim];
+            v[0] = 1.0;
+            Ok(v)
+        }
+
+        async fn embed_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+            self.embed_calls.fetch_add(texts.len(), Ordering::SeqCst);
+            let dim = self.dim();
+            Ok(texts
+                .iter()
+                .map(|_| {
+                    let mut v = vec![0.0f32; dim];
+                    v[0] = 1.0;
+                    v
+                })
+                .collect())
+        }
+    }
+
+    /// Blocker 1 regression: opening `IndexStore` BEFORE `initialize()` with a
+    /// provider whose `model_fingerprint()` transitions `None -> Some("sha256:...")`
+    /// must NOT clobber the warm generation or force re-embeds on restart.
+    #[tokio::test]
+    async fn warm_restart_pre_init_none_fingerprint_preserves_generation_and_zero_reembeds() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let vault = tmp.path().join("vault");
+        let index_dir = tmp.path().join("index");
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::write(vault.join("a.md"), "# Note A\n\nWarm restart body A.\n").unwrap();
+        std::fs::write(vault.join("b.md"), "# Note B\n\nWarm restart body B.\n").unwrap();
+
+        // Run #1: open pre-init (`model_fingerprint() == None`), spawn worker, let it
+        // initialize (transitioning to `sha256:real-weights-v1`), rebuild & index.
+        let p1 = Arc::new(LazyFingerprintProvider::new(8, 8, "sha256:real-weights-v1"));
+        let emb1 = Arc::new(EmbeddingManager::with_provider(
+            &vault,
+            Arc::clone(&p1) as Arc<dyn EmbeddingProvider>,
+        ));
+        assert!(emb1.provider().model_fingerprint().is_none());
+        let pre_meta1 = build_expected_index_meta(&vault, &emb1);
+        let store1 = IndexStore::open_existing_or_create(&index_dir, &pre_meta1).unwrap();
+        let handle1 = IndexHandle::new(store1);
+        let guard1 = handle1.lock_indexing().await;
+        let worker1 = IndexWorker::spawn(
+            vault.clone(),
+            handle1.clone(),
+            emb1,
+            IndexWorkerConfig::default(),
+            CancellationToken::new(),
+            guard1,
+        );
+        handle1.wait_for_indexing().await;
+        assert!(p1.calls() > 0, "cold run #1 must embed vault notes");
+        let warm_gen = handle1.meta().await.unwrap().generation;
+        assert_eq!(
+            handle1.meta().await.unwrap().model_fingerprint,
+            "sha256:real-weights-v1"
+        );
+        worker1.shutdown().await;
+
+        // Run #2 (warm restart): fresh uninitialized provider (`model_fingerprint() == None`),
+        // even with a different pre-init default dim (e.g. 4 vs actual 8) to verify
+        // `open_existing_or_create` preserves `dim()` / `meta()` accurately.
+        let p2 = Arc::new(LazyFingerprintProvider::new(4, 8, "sha256:real-weights-v1"));
+        let emb2 = Arc::new(EmbeddingManager::with_provider(
+            &vault,
+            Arc::clone(&p2) as Arc<dyn EmbeddingProvider>,
+        ));
+        assert!(emb2.provider().model_fingerprint().is_none());
+        let pre_meta2 = build_expected_index_meta(&vault, &emb2);
+        let store2 = IndexStore::open_existing_or_create(&index_dir, &pre_meta2).unwrap();
+        assert_eq!(
+            store2.generation(),
+            warm_gen,
+            "pre-init open must reuse warm generation without bumping"
+        );
+        assert_eq!(
+            store2.meta().dim,
+            8,
+            "reused warm generation must report its actual stored dim"
+        );
+        let handle2 = IndexHandle::new(store2);
+        assert_eq!(handle2.dim(), 8);
+        let guard2 = handle2.lock_indexing().await;
+        let worker2 = IndexWorker::spawn(
+            vault.clone(),
+            handle2.clone(),
+            emb2,
+            IndexWorkerConfig::default(),
+            CancellationToken::new(),
+            guard2,
+        );
+        handle2.wait_for_indexing().await;
+
+        assert_eq!(
+            p2.calls(),
+            0,
+            "warm restart with matching post-init SHA-256 fingerprint must perform 0 re-embeds"
+        );
+        assert_eq!(
+            handle2.meta().await.unwrap().generation,
+            warm_gen,
+            "generation number must remain unchanged across warm restart"
+        );
+        assert_eq!(worker2.status().indexed_notes, 2);
+        worker2.shutdown().await;
+    }
+
+    /// Blocker 3 & Cleanup #2 regression: `IndexWorker::drain_pending` ignores
+    /// symlinks to outside files, `dir.md/` directories, hidden dot-paths, and
+    /// parent traversal paths.
+    #[tokio::test]
+    async fn drain_pending_ignores_symlinks_directories_hidden_and_traversal_paths() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let vault = tmp.path().join("vault");
+        let index_dir = tmp.path().join("index");
+        let outside = tmp.path().join("outside_secret.md");
+        std::fs::create_dir_all(vault.join(".obsidian")).unwrap();
+        std::fs::create_dir_all(vault.join("dir.md")).unwrap();
+        std::fs::write(&outside, "# Secret\n\nOutside vault content.\n").unwrap();
+        std::fs::write(vault.join(".obsidian/internal.md"), "# Hidden\n\nIgnored.\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, vault.join("escape.md")).unwrap();
+
+        let embeddings = Arc::new(EmbeddingManager::disabled(&vault));
+        let meta = build_expected_index_meta(&vault, &embeddings);
+        let store = IndexStore::open(&index_dir, &meta).unwrap();
+        let handle = IndexHandle::new(store);
+        let guard = handle.lock_indexing().await;
+        let worker = IndexWorker::spawn(
+            vault.clone(),
+            handle.clone(),
+            embeddings,
+            IndexWorkerConfig {
+                debounce_window: Duration::from_millis(20),
+                ..IndexWorkerConfig::default()
+            },
+            CancellationToken::new(),
+            guard,
+        );
+        handle.wait_for_indexing().await;
+
+        worker.enqueue_upsert("escape.md");
+        worker.enqueue_upsert("dir.md");
+        worker.enqueue_upsert(".obsidian/internal.md");
+        worker.enqueue_upsert("../outside_secret.md");
+        worker.enqueue_upsert("/etc/passwd");
+        worker.flush().await;
+
+        let stats = handle.list_note_stats().await.unwrap();
+        assert!(
+            stats.is_empty(),
+            "symlinks, dir.md/, hidden paths, and traversal paths must never be indexed; got {stats:?}"
+        );
+        worker.shutdown().await;
+    }
+
+    /// Cleanup #1 regression: if startup `initialize()` fails and later succeeds
+    /// in `drain_pending` with a different dim/fingerprint, `IndexWorker` swaps
+    /// to a fresh generation instead of writing mismatched vectors.
+    #[tokio::test]
+    async fn drain_pending_rebuilds_generation_after_late_init_mismatch() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let vault = tmp.path().join("vault");
+        let index_dir = tmp.path().join("index");
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::write(vault.join("a.md"), "# Note A\n\nBody A.\n").unwrap();
+
+        let provider = Arc::new(LazyFingerprintProvider::new(4, 8, "sha256:late-init-v2"));
+        provider.fail_first_init.store(true, Ordering::SeqCst);
+        let embeddings = Arc::new(EmbeddingManager::with_provider(
+            &vault,
+            Arc::clone(&provider) as Arc<dyn EmbeddingProvider>,
+        ));
+        let pre_meta = build_expected_index_meta(&vault, &embeddings);
+        let store = IndexStore::open_existing_or_create(&index_dir, &pre_meta).unwrap();
+        let initial_gen = store.generation();
+        assert_eq!(store.meta().dim, 4);
+        let handle = IndexHandle::new(store);
+        let guard = handle.lock_indexing().await;
+        let worker = IndexWorker::spawn(
+            vault.clone(),
+            handle.clone(),
+            embeddings,
+            IndexWorkerConfig {
+                debounce_window: Duration::from_millis(20),
+                ..IndexWorkerConfig::default()
+            },
+            CancellationToken::new(),
+            guard,
+        );
+        handle.wait_for_indexing().await;
+        assert_eq!(worker.status().state, IndexState::Error);
+
+        // Trigger incremental upsert now that `initialize()` will succeed with dim=8.
+        worker.enqueue_upsert("a.md");
+        worker.flush().await;
+
+        let post_meta = handle.meta().await.unwrap();
+        assert!(
+            post_meta.generation > initial_gen,
+            "late post-init mismatch must trigger atomic generation swap"
+        );
+        assert_eq!(post_meta.dim, 8);
+        assert_eq!(post_meta.model_fingerprint, "sha256:late-init-v2");
+        assert_eq!(worker.status().state, IndexState::Idle);
+        assert_eq!(worker.status().indexed_notes, 1);
+        worker.shutdown().await;
+    }
+
+    #[test]
+    fn sanitize_indexable_rel_path_rejects_hidden_and_traversal() {
+        assert_eq!(
+            sanitize_indexable_rel_path("plans/note.md").as_deref(),
+            Some("plans/note.md")
+        );
+        assert_eq!(
+            sanitize_indexable_rel_path("./plans/note.md").as_deref(),
+            Some("plans/note.md")
+        );
+        assert!(sanitize_indexable_rel_path(".obsidian/workspace.md").is_none());
+        assert!(sanitize_indexable_rel_path("plans/.hidden.md").is_none());
+        assert!(sanitize_indexable_rel_path(".trash/old.md").is_none());
+        assert!(sanitize_indexable_rel_path("../outside.md").is_none());
+        assert!(sanitize_indexable_rel_path("plans/../outside.md").is_none());
+        assert!(sanitize_indexable_rel_path("/abs/path.md").is_none());
+        assert!(sanitize_indexable_rel_path("").is_none());
     }
 }
