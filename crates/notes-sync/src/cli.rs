@@ -507,9 +507,17 @@ async fn resolve_stdio_index_ownership(
     index_dir: &Path,
 ) -> (IndexOwnership, Option<WorkerOwnershipLock>) {
     let control_base_url = resolve_control_base_url();
-    if probe_matching_daemon(&control_base_url, vault_path)
+    resolve_stdio_index_ownership_with_control_url(vault_path, index_dir, &control_base_url).await
+}
+
+async fn resolve_stdio_index_ownership_with_control_url(
+    vault_path: &Path,
+    index_dir: &Path,
+    control_base_url: &str,
+) -> (IndexOwnership, Option<WorkerOwnershipLock>) {
+    if probe_matching_daemon(control_base_url, vault_path)
         .await
-        .is_some()
+        .is_some_and(|d| d.index.is_some())
     {
         tracing::info!(
             vault = %vault_path.display(),
@@ -1120,5 +1128,105 @@ mod tests {
         );
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn resolve_stdio_index_ownership_honors_worker_lock_and_daemon_index_presence() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let vault = tmp.path().join("vault");
+        let index_dir = tmp.path().join("index");
+        std::fs::create_dir_all(&vault).unwrap();
+
+        // Reserve an ephemeral port and drop the listener so we never hit a live `:8082` daemon.
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_url = format!("http://{}", closed_listener.local_addr().unwrap());
+        drop(closed_listener);
+
+        // 1. Lock-free + no daemon -> Owned(Some(lock)).
+        let (ownership_first, lock_first) =
+            resolve_stdio_index_ownership_with_control_url(&vault, &index_dir, &dead_url).await;
+        assert_eq!(ownership_first, IndexOwnership::Owned);
+        assert!(
+            lock_first.is_some(),
+            "lock-free stdio startup must acquire and return WorkerOwnershipLock"
+        );
+
+        // 2. Lock-held + no daemon -> ExternalDaemon(None).
+        let (ownership_second, lock_second) =
+            resolve_stdio_index_ownership_with_control_url(&vault, &index_dir, &dead_url).await;
+        assert_eq!(ownership_second, IndexOwnership::ExternalDaemon);
+        assert!(
+            lock_second.is_none(),
+            "contended worker.lock must fall back to ExternalDaemon(None)"
+        );
+
+        drop(lock_first);
+
+        // 3. Matching daemon with `index: null` must fall through to `WorkerOwnershipLock`.
+        let vault_for_null = vault.clone();
+        let null_index_app = axum::Router::new().route(
+            "/status",
+            axum::routing::get(move || {
+                let v = vault_for_null.clone();
+                async move {
+                    axum::Json(serde_json::json!({
+                        "daemon_running": true,
+                        "vault_path": v,
+                        "index": null
+                    }))
+                }
+            }),
+        );
+        let null_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let null_url = format!("http://{}", null_listener.local_addr().unwrap());
+        let null_server = tokio::spawn(async move {
+            let _ = axum::serve(null_listener, null_index_app).await;
+        });
+
+        let (ownership_null, lock_null) =
+            resolve_stdio_index_ownership_with_control_url(&vault, &index_dir, &null_url).await;
+        assert_eq!(
+            ownership_null,
+            IndexOwnership::Owned,
+            "daemon with index: null must fall through to worker.lock acquisition"
+        );
+        assert!(lock_null.is_some());
+        drop(lock_null);
+        null_server.abort();
+
+        // 4. Matching daemon with active `index` -> ExternalDaemon(None) even when lock is free.
+        let vault_for_active = vault.clone();
+        let active_index_app = axum::Router::new().route(
+            "/status",
+            axum::routing::get(move || {
+                let v = vault_for_active.clone();
+                async move {
+                    axum::Json(serde_json::json!({
+                        "daemon_running": true,
+                        "vault_path": v,
+                        "index": {
+                            "state": "idle",
+                            "indexed_notes": 1,
+                            "indexed_chunks": 1,
+                            "pending_jobs": 0,
+                            "provider": "mock-daemon",
+                            "model_id": "mock",
+                            "last_error": null
+                        }
+                    }))
+                }
+            }),
+        );
+        let active_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let active_url = format!("http://{}", active_listener.local_addr().unwrap());
+        let active_server = tokio::spawn(async move {
+            let _ = axum::serve(active_listener, active_index_app).await;
+        });
+
+        let (ownership_active, lock_active) =
+            resolve_stdio_index_ownership_with_control_url(&vault, &index_dir, &active_url).await;
+        assert_eq!(ownership_active, IndexOwnership::ExternalDaemon);
+        assert!(lock_active.is_none());
+        active_server.abort();
     }
 }

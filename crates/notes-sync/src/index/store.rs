@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use half::f16;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use thiserror::Error;
@@ -543,7 +543,7 @@ impl IndexStore {
         if !db_path.is_file() {
             return Ok(None);
         }
-        let conn = open_sqlite_connection(&db_path)?;
+        let conn = open_existing_sqlite_connection(&db_path)?;
         let Some(new_meta) = read_meta(&conn)? else {
             return Ok(None);
         };
@@ -1673,6 +1673,27 @@ fn write_current_pointer_atomic(index_dir: &Path, filename: &str) -> Result<(), 
 
 fn open_sqlite_connection(db_path: &Path) -> Result<Connection, IndexError> {
     open_sqlite_connection_with_timeout(db_path, DEFAULT_SQLITE_BUSY_TIMEOUT_MS)
+}
+
+/// Open an already-existing generation SQLite file without `SQLITE_OPEN_CREATE`,
+/// `PRAGMA journal_mode = WAL`, or `chmod`. Used by `try_reopen_current()` so a
+/// concurrently pruned generation never creates a ghost empty `.sqlite` file and
+/// read-only reopens avoid WAL-mode write locks.
+fn open_existing_sqlite_connection(db_path: &Path) -> Result<Connection, IndexError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(db_path, flags).map_err(|source| IndexError::Sqlite {
+        context: "open existing SQLite connection",
+        source,
+    })?;
+    conn.execute_batch(&format!(
+        "PRAGMA busy_timeout = {DEFAULT_SQLITE_BUSY_TIMEOUT_MS};
+         PRAGMA foreign_keys = ON;"
+    ))
+    .map_err(|source| IndexError::Sqlite {
+        context: "configure existing SQLite pragmas",
+        source,
+    })?;
+    Ok(conn)
 }
 
 fn open_sqlite_connection_with_timeout(

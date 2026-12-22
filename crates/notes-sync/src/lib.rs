@@ -276,33 +276,40 @@ fn open_vault_index_store_in(
     index_dir: &Path,
     vault_path: &Path,
     embeddings: &EmbeddingManager,
+    ownership: IndexOwnership,
 ) -> Result<IndexStore, index::IndexError> {
-    // Archive legacy `<vault>/.obsidian/.embeddings-cache.json` (rename, never delete)
-    // before opening the SQLite store or initializing embeddings.
-    let backups_dir = resolve_backups_dir_for_index_dir(index_dir);
-    match index::archive_legacy_json_cache(vault_path, &backups_dir) {
-        Ok(archived) if !archived.is_empty() => {
-            tracing::info!(
-                count = archived.len(),
-                backups_dir = %backups_dir.display(),
-                "Archived legacy JSON embedding cache(s)"
-            );
-        }
-        Ok(_) => {}
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                backups_dir = %backups_dir.display(),
-                "Failed to archive legacy JSON embedding cache; continuing startup"
-            );
+    if ownership == IndexOwnership::Owned {
+        // Archive legacy `<vault>/.obsidian/.embeddings-cache.json` (rename, never delete)
+        // before opening the SQLite store or initializing embeddings.
+        // ExternalDaemon skips archival and leaves vault housekeeping to the owning daemon.
+        let backups_dir = resolve_backups_dir_for_index_dir(index_dir);
+        match index::archive_legacy_json_cache(vault_path, &backups_dir) {
+            Ok(archived) if !archived.is_empty() => {
+                tracing::info!(
+                    count = archived.len(),
+                    backups_dir = %backups_dir.display(),
+                    "Archived legacy JSON embedding cache(s)"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    backups_dir = %backups_dir.display(),
+                    "Failed to archive legacy JSON embedding cache; continuing startup"
+                );
+            }
         }
     }
 
     let meta = build_expected_index_meta(vault_path, embeddings);
-    if embeddings.provider().model_fingerprint().is_none() {
-        // Provider is not yet initialized (e.g. lazy ONNX/Candle): reuse any
-        // structurally valid active v2 generation intact so warm restarts and
-        // concurrent processes never clobber `current` before `IndexWorker`
+    if ownership == IndexOwnership::ExternalDaemon
+        || embeddings.provider().model_fingerprint().is_none()
+    {
+        // ExternalDaemon is a read-only consumer and must NEVER clobber `<index_dir>/current`
+        // with a mismatched provider/dim generation (e.g. `NOTES_EMBED_PROVIDER=disabled`).
+        // Likewise, when an Owned provider is not yet initialized (lazy ONNX/Candle),
+        // reuse any structurally valid active v2 generation intact until `IndexWorker`
         // performs the authoritative post-init compatibility check.
         IndexStore::open_existing_or_create(index_dir, &meta)
     } else {
@@ -397,7 +404,12 @@ impl SharedState {
         let vault_for_open = config.vault_path.clone();
         let embeddings_for_open = Arc::clone(&embeddings);
         let opened_store = tokio::task::spawn_blocking(move || {
-            open_vault_index_store_in(&index_dir_for_open, &vault_for_open, &embeddings_for_open)
+            open_vault_index_store_in(
+                &index_dir_for_open,
+                &vault_for_open,
+                &embeddings_for_open,
+                ownership,
+            )
         })
         .await??;
         let index = IndexHandle::new(opened_store);
@@ -1982,6 +1994,111 @@ mod tests {
         assert!(
             saw_graph_update,
             "ExternalDaemon VaultWatcher must keep GraphIndex live on external edits"
+        );
+
+        shared.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn external_daemon_disabled_provider_preserves_existing_generation_and_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path().join("vault");
+        let index_dir = tmp.path().join("index");
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::write(
+            vault.join("seeded.md"),
+            "# Seeded\n\nIndexed by an active daemon.\n",
+        )
+        .unwrap();
+
+        // Seed a live index generation with a non-disabled provider (`StubEmbeddingProvider`, dim=4).
+        let stub_provider = std::sync::Arc::new(
+            crate::embeddings::provider::StubEmbeddingProvider::new(4)
+                .with_fingerprint("stub-fp-v1"),
+        );
+        let stub_embeddings =
+            crate::EmbeddingManager::with_provider(&vault, stub_provider);
+        let seed_meta = super::build_expected_index_meta(&vault, &stub_embeddings);
+        let mut seed_store = crate::IndexStore::open(&index_dir, &seed_meta).unwrap();
+        seed_store
+            .upsert_note(&crate::index::NoteIndexInput {
+                path: "seeded.md".to_string(),
+                title: "Seeded".to_string(),
+                folder: String::new(),
+                tags: Vec::new(),
+                aliases: Vec::new(),
+                content_hash: "a1b2c3d4e5f6".to_string(),
+                note_tokens: 8,
+                outline_sections: 1,
+                mtime_ns: 1_700_000_000_000_000_000,
+                size_bytes: 42,
+                indexed_at: 1_700_000_000,
+                sections: vec![crate::index::SectionIndexInput {
+                    section_id: "seeded".to_string(),
+                    section_path: "Seeded".to_string(),
+                    heading_level: 1,
+                    start_line: 1,
+                    end_line: 3,
+                    section_tokens: 8,
+                }],
+                chunks: vec![crate::index::ChunkIndexInput {
+                    chunk_idx: 0,
+                    section_id: Some("seeded".to_string()),
+                    section_path: Some("Seeded".to_string()),
+                    start_line: 1,
+                    end_line: 3,
+                    section_tokens: 8,
+                    is_whole_note: true,
+                    address: "seeded.md#seeded".to_string(),
+                    content_hash: "a1b2c3d4e5f6".to_string(),
+                    chunk_hash: "0123456789ab".to_string(),
+                    text_body: "Indexed by an active daemon.".to_string(),
+                    embedding: vec![1.0, 0.0, 0.0, 0.0],
+                }],
+                links: Vec::new(),
+            })
+            .unwrap();
+        let seeded_gen = seed_store.meta().generation;
+        let seeded_counts = seed_store.count_notes_and_chunks().unwrap();
+        assert_eq!(seeded_counts, (1, 1));
+        let current_before = std::fs::read_to_string(index_dir.join("current")).unwrap();
+        drop(seed_store);
+
+        // Construct `SharedState` in `ExternalDaemon` mode with `EmbeddingProviderKind::Disabled`
+        // (an eager-fingerprint provider with `dim = 1` that would clobber under `OpenMode::Strict`).
+        let config = crate::Config {
+            vault_path: vault.clone(),
+            vault_name: "external-daemon-preserve-vault".to_string(),
+            embeddings: crate::EmbeddingConfig {
+                provider: crate::EmbeddingProviderKind::Disabled,
+                ..crate::EmbeddingConfig::default()
+            },
+            search: crate::SearchConfig::default(),
+        };
+
+        let shared = crate::SharedState::new_with_index_dir_cancel_and_ownership(
+            config,
+            index_dir.clone(),
+            tokio_util::sync::CancellationToken::new(),
+            crate::IndexOwnership::ExternalDaemon,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let current_after = std::fs::read_to_string(index_dir.join("current")).unwrap();
+        assert_eq!(
+            current_after, current_before,
+            "ExternalDaemon must not overwrite <index_dir>/current"
+        );
+        let live_meta = shared.index_handle().meta().await.unwrap();
+        assert_eq!(live_meta.generation, seeded_gen);
+        assert_eq!(live_meta.provider_id, seed_meta.provider_id);
+        assert_eq!(live_meta.dim, 4);
+        assert_eq!(
+            shared.index_handle().counts().await.unwrap(),
+            seeded_counts,
+            "ExternalDaemon must preserve existing indexed (notes, chunks) counts"
         );
 
         shared.shutdown().await;

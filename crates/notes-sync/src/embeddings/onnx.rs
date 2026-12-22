@@ -519,7 +519,8 @@ fn load_onnx_state(
         })?
         .with_execution_providers([CPUExecutionProvider::default()
             .with_arena_allocator(false)
-            .build()])
+            .build()
+            .error_on_failure()])
         .map_err(|err| EmbeddingError::ModelLoad(format!("failed to configure ORT CPU EP: {err}")))?
         .commit_from_file(&files.model_path)
         .map_err(|err| {
@@ -1161,45 +1162,72 @@ mod tests {
             fingerprint: baseline_fp.clone(),
         };
 
-        let mut baseline_vecs = Vec::with_capacity(chunks.len());
+        // 1. ORT option parity (`batch=1` candidate vs `batch=1` baseline with default arena/mem_pattern ON).
+        let mut baseline_b1_vecs = Vec::with_capacity(chunks.len());
+        for batch in chunks.chunks(1) {
+            baseline_b1_vecs.extend(run_onnx_batch(&mut baseline_state, batch).unwrap());
+        }
+
+        // 2. Cross-batch Q8 parity (`batch=1` candidate vs `v0.7.0` `batch=16` baseline).
+        let mut baseline_b16_vecs = Vec::with_capacity(chunks.len());
         for batch in chunks.chunks(16) {
-            baseline_vecs.extend(run_onnx_batch(&mut baseline_state, batch).unwrap());
+            baseline_b16_vecs.extend(run_onnx_batch(&mut baseline_state, batch).unwrap());
         }
 
         assert_eq!(
             candidate_fp, baseline_fp,
             "model_fingerprint must be byte-identical across v0.7.0 and v0.7.1"
         );
-        assert_eq!(candidate_vecs.len(), baseline_vecs.len());
+        assert_eq!(candidate_vecs.len(), baseline_b1_vecs.len());
+        assert_eq!(candidate_vecs.len(), baseline_b16_vecs.len());
 
-        let mut min_cosine = f64::INFINITY;
-        let mut max_abs_diff = 0.0f32;
-        for (c, b) in candidate_vecs.iter().zip(baseline_vecs.iter()) {
-            assert_eq!(c.len(), b.len());
-            let mut dot = 0.0f64;
-            let mut nc = 0.0f64;
-            let mut nb = 0.0f64;
-            for (&x, &y) in c.iter().zip(b.iter()) {
-                dot += f64::from(x) * f64::from(y);
-                nc += f64::from(x) * f64::from(x);
-                nb += f64::from(y) * f64::from(y);
-                max_abs_diff = max_abs_diff.max((x - y).abs());
+        let measure_parity = |candidate: &[Vec<f32>], baseline: &[Vec<f32>]| -> (f64, f32) {
+            let mut min_cosine = f64::INFINITY;
+            let mut max_abs_diff = 0.0f32;
+            for (c, b) in candidate.iter().zip(baseline.iter()) {
+                assert_eq!(c.len(), b.len());
+                let mut dot = 0.0f64;
+                let mut nc = 0.0f64;
+                let mut nb = 0.0f64;
+                for (&x, &y) in c.iter().zip(b.iter()) {
+                    dot += f64::from(x) * f64::from(y);
+                    nc += f64::from(x) * f64::from(x);
+                    nb += f64::from(y) * f64::from(y);
+                    max_abs_diff = max_abs_diff.max((x - y).abs());
+                }
+                let cos = dot / (nc.sqrt() * nb.sqrt());
+                min_cosine = min_cosine.min(cos);
             }
-            let cos = dot / (nc.sqrt() * nb.sqrt());
-            min_cosine = min_cosine.min(cos);
-        }
+            (min_cosine, max_abs_diff)
+        };
 
-        println!("PARITY_MIN_COSINE={min_cosine:.8}");
-        println!("PARITY_MAX_ABS_DIFF={max_abs_diff:.8}");
+        let (min_cosine_b1, max_abs_diff_b1) = measure_parity(&candidate_vecs, &baseline_b1_vecs);
+        let (min_cosine_b16, max_abs_diff_b16) =
+            measure_parity(&candidate_vecs, &baseline_b16_vecs);
+
+        println!("PARITY_B1_MIN_COSINE={min_cosine_b1:.8}");
+        println!("PARITY_B1_MAX_ABS_DIFF={max_abs_diff_b1:.8}");
+        println!("PARITY_B16_MIN_COSINE={min_cosine_b16:.8}");
+        println!("PARITY_B16_MAX_ABS_DIFF={max_abs_diff_b16:.8}");
         println!("PARITY_FINGERPRINT_MATCH=true ({candidate_fp})");
 
+        // Disabling BFCArena + memory pattern must introduce zero numerical drift.
         assert!(
-            min_cosine >= 0.99999,
-            "min cosine {min_cosine} < 0.99999"
+            min_cosine_b1 >= 0.99999,
+            "b1 ORT option parity min_cosine_b1 {min_cosine_b1} < 0.99999"
         );
         assert!(
-            max_abs_diff < 1e-5,
-            "max_abs_diff {max_abs_diff} >= 1e-5"
+            max_abs_diff_b1 < 1e-5,
+            "b1 ORT option parity max_abs_diff_b1 {max_abs_diff_b1} >= 1e-5"
+        );
+
+        // Cross-batch Q8 `DynamicQuantizeLinear` computes a single per-tensor activation
+        // (scale, zero_point) across `[B, L, D]`, so `batch=16` introduces minor INT8 rounding
+        // variance (~0.005 cosine) relative to `batch=1`. `batch=1` is higher fidelity and
+        // matches `embed_query`.
+        assert!(
+            min_cosine_b16 >= 0.99,
+            "b16 cross-batch Q8 parity min_cosine_b16 {min_cosine_b16} < 0.99"
         );
     }
 }
