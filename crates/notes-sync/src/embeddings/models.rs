@@ -44,7 +44,12 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[ModelSpec {
     description: "BGE-small-en-v1.5 Q8 ONNX (384-dim, 512-tok, CLS pooling)",
     dim: DEFAULT_ONNX_DIM,
     max_tokens: DEFAULT_ONNX_MAX_TOKENS,
-    files: &["onnx/model_quantized.onnx", "tokenizer.json", "config.json"],
+    files: &[
+        "onnx/model_quantized.onnx",
+        "onnx/model_quantized.onnx_data",
+        "tokenizer.json",
+        "config.json",
+    ],
 }];
 
 /// Typed errors for local model storage and CLI management.
@@ -310,7 +315,8 @@ pub fn list_models_in(models_root: &Path) -> Vec<ModelStatus> {
         known_dirs.insert(sanitized.clone());
         let dir = models_root.join(&sanitized);
         let (files_present, total_bytes) = scan_model_dir(&dir);
-        let state = if find_onnx_model_files(&dir).is_some() {
+        let all_spec_files_present = spec.files.iter().all(|rel| dir.join(rel).is_file());
+        let state = if all_spec_files_present && find_onnx_model_files(&dir).is_some() {
             ModelInstallState::Installed
         } else if !files_present.is_empty() {
             ModelInstallState::Partial
@@ -760,17 +766,27 @@ mod tests {
         assert_eq!(initial[0].id, DEFAULT_ONNX_MODEL_ID);
         assert_eq!(initial[0].state, ModelInstallState::NotInstalled);
 
-        // Create installed model
+        // Create partial model (missing external weights file -> Partial, not Installed)
         let model_dir = resolve_model_dir_in(&root, DEFAULT_ONNX_MODEL_ID).unwrap();
         fs::create_dir_all(model_dir.join("onnx")).unwrap();
         fs::write(model_dir.join("onnx/model_quantized.onnx"), vec![1u8; 64]).unwrap();
         fs::write(model_dir.join("tokenizer.json"), vec![2u8; 32]).unwrap();
         fs::write(model_dir.join("config.json"), vec![3u8; 16]).unwrap();
 
+        let partial = list_models_in(&root);
+        assert_eq!(partial[0].state, ModelInstallState::Partial);
+
+        // Add external weights data file -> Installed
+        fs::write(
+            model_dir.join("onnx/model_quantized.onnx_data"),
+            vec![4u8; 128],
+        )
+        .unwrap();
+
         let installed = list_models_in(&root);
         assert_eq!(installed[0].state, ModelInstallState::Installed);
-        assert_eq!(installed[0].total_bytes, 112);
-        assert_eq!(installed[0].files_present.len(), 3);
+        assert_eq!(installed[0].total_bytes, 240);
+        assert_eq!(installed[0].files_present.len(), 4);
 
         // Traversal attempts fail before touching disk
         assert!(matches!(
@@ -816,6 +832,10 @@ mod tests {
                 get(|| async { vec![0xABu8; 128] }),
             )
             .route(
+                "/onnx-community/bge-small-en-v1.5-ONNX/resolve/main/onnx/model_quantized.onnx_data",
+                get(|| async { vec![0xCDu8; 256] }),
+            )
+            .route(
                 "/onnx-community/bge-small-en-v1.5-ONNX/resolve/main/tokenizer.json",
                 get(|| async { r#"{"version":"1.0"}"# }),
             )
@@ -837,9 +857,9 @@ mod tests {
         let summary = download_model_in(&root, DEFAULT_ONNX_MODEL_ID, &base_url, false)
             .await
             .unwrap();
-        assert_eq!(summary.downloaded_files.len(), 3);
+        assert_eq!(summary.downloaded_files.len(), 4);
         assert!(summary.skipped_files.is_empty());
-        assert!(summary.total_bytes > 128);
+        assert!(summary.total_bytes > 384);
         assert!(find_onnx_model_files(&summary.model_dir).is_some());
 
         #[cfg(unix)]
@@ -860,7 +880,7 @@ mod tests {
             .await
             .unwrap();
         assert!(second.downloaded_files.is_empty());
-        assert_eq!(second.skipped_files.len(), 3);
+        assert_eq!(second.skipped_files.len(), 4);
 
         server.abort();
     }
