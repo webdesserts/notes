@@ -399,6 +399,7 @@ fn split_line_range(
 
     let mut out = Vec::new();
     let mut cur = start_line;
+    let mut prev_chunk_end = 0usize;
 
     while cur <= end_line {
         let cur_line = lines[cur - 1];
@@ -413,6 +414,7 @@ fn split_line_range(
                     body: piece,
                 });
             }
+            prev_chunk_end = cur;
             cur += 1;
             continue;
         }
@@ -439,12 +441,14 @@ fn split_line_range(
         }
 
         // Prefer ending on a paragraph break (blank line) within the last
-        // quarter of the window so we avoid splitting mid-paragraph.
+        // quarter of the window so we avoid splitting mid-paragraph, while
+        // never snapping back to or before `prev_chunk_end`.
         let min_snap_bytes = (body_budget * 3) / 4;
+        let snap_floor = cur.max(prev_chunk_end);
         let mut chunk_end = max_end;
         let mut scan_bytes = acc_bytes;
         let mut candidate = max_end;
-        while candidate > cur && scan_bytes >= min_snap_bytes {
+        while candidate > snap_floor && scan_bytes >= min_snap_bytes {
             if lines[candidate - 1].trim().is_empty() {
                 chunk_end = candidate;
                 break;
@@ -460,8 +464,12 @@ fn split_line_range(
         });
 
         // Compute next start line with line-level overlap, guaranteeing strict
-        // forward progress (`next_cur >= cur + 1`).
-        let next_cur = if overlap_bytes == 0 {
+        // forward progress (`next_cur >= cur + 1`) and capping overlap so the
+        // next iteration can always include at least `lines[chunk_end]`
+        // (1-based line `chunk_end + 1`), preventing shrinking subset chunks.
+        let next_line_cost = lines[chunk_end].len() + 1; // +1 for '\n'
+        let effective_overlap = overlap_bytes.min(body_budget.saturating_sub(next_line_cost));
+        let next_cur = if effective_overlap == 0 {
             chunk_end + 1
         } else {
             let mut back = chunk_end;
@@ -474,7 +482,7 @@ fn split_line_range(
                 } else {
                     line_len + 1
                 };
-                if ov_bytes + added > overlap_bytes {
+                if ov_bytes + added > effective_overlap {
                     break;
                 }
                 ov_bytes += added;
@@ -484,6 +492,7 @@ fn split_line_range(
             chosen.max(cur + 1)
         };
 
+        prev_chunk_end = chunk_end;
         cur = next_cur;
     }
 
@@ -648,6 +657,65 @@ mod tests {
             assert_eq!(c.section_tokens, out.outline.note_tokens);
             assert!(c.text_tokens <= DEFAULT_MAX_CHUNK_TOKENS + 2);
             assert!(c.text.starts_with("# Solo Small\n"));
+        }
+    }
+
+    #[test]
+    fn single_heading_with_small_preamble_under_2000_tokens_collapses_to_whole_note() {
+        // ~400-token preamble (<= 800) + single heading + ~500-token body = ~900 tokens (<= 2,000)
+        let preamble = repeat_lines("Intro", 20, 70);
+        let body = repeat_lines("Body", 25, 70);
+        let content = format!("{preamble}\n\n# Solo Heading\n{body}\n");
+        let out = chunk_note(
+            "plans/small-preamble-solo.md",
+            Some("Small Preamble Solo"),
+            &content,
+            &ChunkConfig::default(),
+        );
+
+        assert_eq!(out.outline.heading_count, 1);
+        assert!(!out.outline.has_long_preamble);
+        assert!(out.outline.note_tokens > WHOLE_NOTE_MAX_TOKENS);
+        assert!(out.outline.note_tokens <= SINGLE_SECTION_MAX_TOKENS);
+        assert!(out.is_whole_note);
+        assert!(out.chunks.len() >= 2);
+
+        for c in &out.chunks {
+            assert!(c.is_whole_note);
+            assert_eq!(c.section_id, None);
+            assert_eq!(c.address, "notes:plans/small-preamble-solo.md");
+        }
+    }
+
+    #[test]
+    fn single_heading_with_long_preamble_under_2000_tokens_uses_line_ranges() {
+        // ~900-token preamble (> 800) + single heading + ~300-token body = ~1,200 tokens (<= 2,000)
+        let preamble = repeat_lines("LongIntro", 45, 70);
+        let body = repeat_lines("Body", 15, 70);
+        let content = format!("{preamble}\n\n# Solo Heading\n{body}\n");
+        let out = chunk_note(
+            "plans/long-preamble-solo.md",
+            Some("Long Preamble Solo"),
+            &content,
+            &ChunkConfig::default(),
+        );
+
+        assert_eq!(out.outline.heading_count, 1);
+        assert!(out.outline.has_long_preamble);
+        assert!(out.outline.note_tokens <= SINGLE_SECTION_MAX_TOKENS);
+        assert!(!out.is_whole_note);
+        assert!(!out.chunks.is_empty());
+
+        for c in &out.chunks {
+            assert!(!c.is_whole_note);
+            assert_eq!(c.section_id, None);
+            assert_eq!(
+                c.address,
+                format!(
+                    "notes:plans/long-preamble-solo.md#L{}..{}",
+                    c.start_line, c.end_line
+                )
+            );
         }
     }
 
@@ -873,6 +941,71 @@ mod tests {
             assert!(pair[1].start_line <= pair[0].end_line);
             assert!(pair[1].end_line > pair[0].end_line);
         }
+    }
+
+    #[test]
+    fn overlap_caps_before_near_budget_unwrapped_paragraph() {
+        // 8 short bullet lines (~280 B total) followed by a single unwrapped
+        // ~1,500-byte paragraph (just under default ~1,650 B body budget).
+        let short_lines: String = (1..=8)
+            .map(|i| format!("- Short bullet item {i:02} with context"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let unwrapped_para = "paragraph ".repeat(150); // 1,500 bytes on line 9
+        let content = format!("{short_lines}\n{unwrapped_para}\nTrailing line.\n");
+
+        let out = chunk_note(
+            "notes/unwrapped.md",
+            Some("Unwrapped"),
+            &content,
+            &ChunkConfig::default(),
+        );
+
+        assert!(out.chunks.len() >= 2);
+        assert_eq!(out.chunks[0].start_line, 1);
+        assert_eq!(out.chunks[0].end_line, 8);
+        // Chunk 1 must overlap into the tail of 1..=8 AND include line 9 (no subset chunks).
+        assert!(out.chunks[1].start_line > out.chunks[0].start_line);
+        assert!(out.chunks[1].start_line <= out.chunks[0].end_line);
+        assert!(out.chunks[1].end_line >= 9);
+
+        for pair in out.chunks.windows(2) {
+            assert!(
+                pair[1].end_line > pair[0].end_line,
+                "chunk end_line did not advance: {pair:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn overlap_resets_before_oversized_line() {
+        // 8 short bullet lines followed by a single oversized line (> body_budget).
+        let short_lines: String = (1..=8)
+            .map(|i| format!("- Short bullet item {i:02} with context"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let oversized_line = "oversized ".repeat(250); // 2,500 bytes on line 9
+        let content = format!("{short_lines}\n{oversized_line}\nTrailing line.\n");
+
+        let out = chunk_note(
+            "notes/oversized-after-short.md",
+            Some("Oversized"),
+            &content,
+            &ChunkConfig::default(),
+        );
+
+        assert!(out.chunks.len() >= 3);
+        assert_eq!(out.chunks[0].start_line, 1);
+        assert_eq!(out.chunks[0].end_line, 8);
+        // Immediately advances to the oversized line 9 with no shrinking subset chunks (2..=8, etc.).
+        assert_eq!(out.chunks[1].start_line, 9);
+        assert_eq!(out.chunks[1].end_line, 9);
+        assert!(out.chunks[1].end_line > out.chunks[0].end_line);
+
+        // Trailing line after the oversized line is not skipped.
+        let last = out.chunks.last().unwrap();
+        assert_eq!(last.start_line, 10);
+        assert!(last.end_line > 9);
     }
 
     #[test]

@@ -252,13 +252,18 @@ impl LocatedWikiLink {
     }
 
     /// Split [`Self::raw_target`] into `(note_part, Option<heading_part>)` at
-    /// the last `#` character.
+    /// the last `#` character, or return `("", Some(fragment))` when the link
+    /// targets a heading/block within the current note (starts with `#`).
     ///
     /// - `"Note#Heading"` -> `("Note", Some("Heading"))`
     /// - `"Queue #7 & #8#Summary"` -> `("Queue #7 & #8", Some("Summary"))`
     /// - `"#Local Heading"` -> `("", Some("Local Heading"))`
+    /// - `"#Phase #1"` -> `("", Some("Phase #1"))`
     /// - `"Plain Note"` -> `("Plain Note", None)`
     pub fn split_target(&self) -> (&str, Option<&str>) {
+        if let Some(fragment) = self.raw_target.strip_prefix('#') {
+            return ("", Some(fragment));
+        }
         if let Some(pos) = self.raw_target.rfind('#') {
             (self.raw_target[..pos].trim(), Some(&self.raw_target[pos + 1..]))
         } else {
@@ -779,6 +784,24 @@ Within-note [[#Local Heading]] and [[#^blk-1]]";
         );
         assert!(links[5].is_within_note());
         assert_eq!(links[5].split_target(), ("", Some("^blk-1")));
+    }
+
+    #[test]
+    fn within_note_heading_containing_hash_aligns_split_target_and_candidates() {
+        let links = parse_wiki_links_with_lines("Jump to [[#Phase #1]] or [[#Phase #1|P1]].");
+        assert_eq!(links.len(), 2);
+
+        for link in &links {
+            assert!(link.is_within_note());
+            assert_eq!(link.raw_target, "#Phase #1");
+            assert_eq!(link.split_target(), ("", Some("Phase #1")));
+            assert_eq!(
+                link.split_target_candidates(),
+                vec![("", Some("Phase #1"))]
+            );
+        }
+        assert_eq!(links[0].alias, None);
+        assert_eq!(links[1].alias.as_deref(), Some("P1"));
     }
 
     #[test]
