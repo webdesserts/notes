@@ -43,6 +43,11 @@ blake3 = "1"
 rusqlite = { version = "0.37", features = ["bundled", "modern_sqlite"] }
 half = "2"
 
+# Local ONNX Runtime inference (locked Gate G1 universal arm64 + x86_64 static pin)
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "ndarray", "tracing", "download-binaries"] }
+tokenizers = { version = "1.0.0", default-features = false, features = ["serialize", "convert", "normalizers", "wordpiece"] }
+ndarray = "0.16"
+
 # Serialization (for sync crates)
 serde_yaml = "0.9"
 bincode = "1.3"

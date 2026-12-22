@@ -7,6 +7,11 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use crate::config::DEFAULT_ONNX_MODEL_ID;
+use crate::embeddings::models::{
+    HUGGINGFACE_BASE_URL, download_model_in, format_bytes, list_models_in, remove_model_in,
+    resolve_model_dir_in, resolve_models_root_dir,
+};
 use crate::{Config, run_http_server, run_stdio_server};
 use clap::Parser;
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
@@ -38,6 +43,12 @@ pub enum Command {
     Sync {
         #[command(subcommand)]
         action: SyncAction,
+    },
+
+    /// Manage local ONNX embedding models
+    Models {
+        #[command(subcommand)]
+        action: ModelsAction,
     },
 
     /// Start all services (sync + MCP HTTP)
@@ -118,6 +129,36 @@ pub enum SyncAction {
         /// Device name to advertise during pairing (default: system hostname)
         #[arg(long)]
         device_name: Option<String>,
+    },
+}
+
+#[derive(clap::Subcommand)]
+pub enum ModelsAction {
+    /// List supported and installed local ONNX models
+    List,
+
+    /// Print the resolved local directory for a model
+    Path {
+        /// Model ID (default: onnx-community/bge-small-en-v1.5-ONNX)
+        #[arg(default_value = DEFAULT_ONNX_MODEL_ID)]
+        model_id: String,
+    },
+
+    /// Download a local ONNX model from Hugging Face Hub
+    Download {
+        /// Model ID (default: onnx-community/bge-small-en-v1.5-ONNX)
+        #[arg(default_value = DEFAULT_ONNX_MODEL_ID)]
+        model_id: String,
+
+        /// Re-download files even if they already exist locally
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Remove a cached local ONNX model directory
+    Remove {
+        /// Model ID to remove
+        model_id: String,
     },
 }
 
@@ -206,6 +247,8 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(1);
         }
 
+        Some(Command::Models { action }) => run_models_command(action).await,
+
         #[cfg(feature = "sync")]
         Some(Command::Up {
             vault,
@@ -251,6 +294,60 @@ fn init_mcp_tracing() {
         .init();
 }
 
+async fn run_models_command(action: ModelsAction) -> Result<(), Box<dyn std::error::Error>> {
+    let models_root = resolve_models_root_dir()?;
+
+    match action {
+        ModelsAction::List => {
+            let models = list_models_in(&models_root);
+            println!("Models directory: {}", models_root.display());
+            for model in models {
+                println!("\n{}", model.id);
+                if let Some(desc) = &model.description {
+                    println!("  Description: {desc}");
+                }
+                println!("  Status:      {}", model.state.as_str());
+                println!("  Path:        {}", model.path.display());
+                println!("  Size:        {}", format_bytes(model.total_bytes));
+                if model.files_present.is_empty() {
+                    println!("  Files:       (none)");
+                } else {
+                    println!("  Files:       {}", model.files_present.join(", "));
+                }
+            }
+            Ok(())
+        }
+        ModelsAction::Path { model_id } => {
+            let dir = resolve_model_dir_in(&models_root, &model_id)?;
+            println!("{}", dir.display());
+            Ok(())
+        }
+        ModelsAction::Download { model_id, force } => {
+            println!("Downloading `{model_id}` into {}...", models_root.display());
+            let summary =
+                download_model_in(&models_root, &model_id, HUGGINGFACE_BASE_URL, force).await?;
+            println!(
+                "Model `{}` ready at {} ({})",
+                summary.model_id,
+                summary.model_dir.display(),
+                format_bytes(summary.total_bytes)
+            );
+            if !summary.downloaded_files.is_empty() {
+                println!("  Downloaded: {}", summary.downloaded_files.join(", "));
+            }
+            if !summary.skipped_files.is_empty() {
+                println!("  Already present: {}", summary.skipped_files.join(", "));
+            }
+            Ok(())
+        }
+        ModelsAction::Remove { model_id } => {
+            let removed = remove_model_in(&models_root, &model_id)?;
+            println!("Removed `{model_id}` from {}", removed.display());
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,5 +377,50 @@ mod tests {
         Cli::command().debug_assert();
         assert!(Cli::try_parse_from(["notes", "--version"]).is_err());
         assert!(Cli::try_parse_from(["notes", "mcp", "io", "--vault", "/tmp/v"]).is_ok());
+
+        // `notes models` subcommands
+        let parsed = Cli::try_parse_from(["notes", "models", "list"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Some(Command::Models {
+                action: ModelsAction::List
+            })
+        ));
+
+        let parsed = Cli::try_parse_from(["notes", "models", "path"]).unwrap();
+        match parsed.command {
+            Some(Command::Models {
+                action: ModelsAction::Path { model_id },
+            }) => assert_eq!(model_id, DEFAULT_ONNX_MODEL_ID),
+            _ => panic!("expected ModelsAction::Path"),
+        }
+
+        let parsed = Cli::try_parse_from(["notes", "models", "download", "--force"]).unwrap();
+        match parsed.command {
+            Some(Command::Models {
+                action: ModelsAction::Download { model_id, force },
+            }) => {
+                assert_eq!(model_id, DEFAULT_ONNX_MODEL_ID);
+                assert!(force);
+            }
+            _ => panic!("expected ModelsAction::Download"),
+        }
+
+        let parsed = Cli::try_parse_from([
+            "notes",
+            "models",
+            "remove",
+            "onnx-community/bge-small-en-v1.5-ONNX",
+        ])
+        .unwrap();
+        match parsed.command {
+            Some(Command::Models {
+                action: ModelsAction::Remove { model_id },
+            }) => assert_eq!(model_id, DEFAULT_ONNX_MODEL_ID),
+            _ => panic!("expected ModelsAction::Remove"),
+        }
+
+        // `notes models remove` requires a model_id
+        assert!(Cli::try_parse_from(["notes", "models", "remove"]).is_err());
     }
 }

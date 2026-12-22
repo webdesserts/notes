@@ -9,11 +9,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::fs;
 use tokio::sync::{Mutex, RwLock};
 
+use crate::config::EmbeddingConfig;
+
 use super::persist::{
     CACHE_FILENAME, CacheEntry, ValidatedCache, build_envelope, decode_cache,
     encode_and_write_cache,
 };
-use super::provider::{CandleProvider, EmbeddingError, EmbeddingProvider};
+use super::provider::{
+    CandleProvider, EmbeddingError, EmbeddingProvider, provider_from_config_with_fallback,
+};
 
 /// Manages semantic embeddings for notes.
 ///
@@ -71,9 +75,21 @@ impl EmbeddingManager {
     ///
     /// The model will be downloaded automatically if not present (unless
     /// compiled with `embedded-model`).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "default constructor retained for tests and callers")
+    )]
     pub fn new(vault_path: &Path) -> Self {
         let model_dir = vault_path.join(".obsidian/models/all-MiniLM-L6-v2");
         Self::with_provider(vault_path, Arc::new(CandleProvider::new(model_dir)))
+    }
+
+    /// Create a new embedding manager from [`EmbeddingConfig`], selecting
+    /// [`super::LocalOnnxProvider`] when configured and installed locally, or
+    /// falling back to [`CandleProvider`] when local ONNX weights are absent.
+    pub fn from_config(vault_path: &Path, config: &EmbeddingConfig) -> Self {
+        let provider = provider_from_config_with_fallback(config, vault_path);
+        Self::with_provider(vault_path, provider)
     }
 
     /// Create a new embedding manager backed by an explicit [`EmbeddingProvider`].

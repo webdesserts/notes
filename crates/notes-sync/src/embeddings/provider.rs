@@ -9,12 +9,16 @@
 
 use async_trait::async_trait;
 use semantic_embeddings::SemanticEmbeddings;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
+use crate::config::{EmbeddingConfig, EmbeddingProviderKind};
+
 #[cfg(not(feature = "embedded-model"))]
 use super::download::download_model;
+use super::models::find_onnx_model_files;
+use super::onnx::LocalOnnxProvider;
 
 /// Provider identifier for the built-in pure-Rust Candle backend.
 pub const CANDLE_PROVIDER_ID: &str = "candle";
@@ -279,10 +283,6 @@ impl CandleProvider {
     /// Create a new `CandleProvider` with an explicit token truncation ceiling.
     ///
     /// Rejects values outside `1..=CANDLE_MINILM_MAX_POSITION_EMBEDDINGS` (`1..=512`).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "explicit max_tokens override for callers and tests")
-    )]
     pub fn with_max_tokens(model_dir: PathBuf, max_tokens: usize) -> Result<Self, EmbeddingError> {
         validate_candle_max_tokens(max_tokens, CANDLE_MINILM_MAX_POSITION_EMBEDDINGS)?;
         Ok(Self {
@@ -487,6 +487,91 @@ impl EmbeddingProvider for CandleProvider {
         }
 
         Ok(vectors)
+    }
+}
+
+/// Construct an [`EmbeddingProvider`] strictly matching [`EmbeddingConfig`].
+///
+/// For [`EmbeddingProviderKind::LocalOnnx`], returns a [`LocalOnnxProvider`]
+/// even if the local model files are not yet downloaded; calling `initialize()`
+/// will return an actionable error pointing to `notes models download`.
+pub fn provider_from_config(
+    config: &EmbeddingConfig,
+    vault_path: &Path,
+) -> Result<Arc<dyn EmbeddingProvider>, EmbeddingError> {
+    match config.provider {
+        EmbeddingProviderKind::Candle => {
+            let model_dir = config
+                .model_path
+                .clone()
+                .unwrap_or_else(|| vault_path.join(".obsidian/models/all-MiniLM-L6-v2"));
+            let max_tokens = config.effective_max_tokens();
+            Ok(Arc::new(CandleProvider::with_max_tokens(
+                model_dir, max_tokens,
+            )?))
+        }
+        EmbeddingProviderKind::LocalOnnx => Ok(Arc::new(LocalOnnxProvider::from_config(config)?)),
+        EmbeddingProviderKind::OpenAiCompatible => Err(EmbeddingError::ModelLoad(
+            "openai-compatible embedding provider is not enabled in local-only mode".to_string(),
+        )),
+        EmbeddingProviderKind::Disabled => Err(EmbeddingError::ModelLoad(
+            "embedding provider is disabled in configuration".to_string(),
+        )),
+    }
+}
+
+/// Construct an [`EmbeddingProvider`] from [`EmbeddingConfig`], falling back to
+/// [`CandleProvider`] when `local-onnx` is configured but its weights have not
+/// yet been downloaded locally.
+pub fn provider_from_config_with_fallback(
+    config: &EmbeddingConfig,
+    vault_path: &Path,
+) -> Arc<dyn EmbeddingProvider> {
+    let candle_fallback = || {
+        let model_dir = vault_path.join(".obsidian/models/all-MiniLM-L6-v2");
+        Arc::new(CandleProvider::new(model_dir)) as Arc<dyn EmbeddingProvider>
+    };
+
+    match config.provider {
+        EmbeddingProviderKind::LocalOnnx => match LocalOnnxProvider::from_config(config) {
+            Ok(provider) if find_onnx_model_files(provider.model_location()).is_some() => {
+                Arc::new(provider)
+            }
+            Ok(provider) => {
+                tracing::warn!(
+                    model_id = provider.model_id(),
+                    path = %provider.model_location().display(),
+                    "Local ONNX model not found; falling back to CandleProvider. \
+                     Run `notes models download {}` to install local ONNX weights.",
+                    provider.model_id()
+                );
+                candle_fallback()
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Invalid local-onnx embedding configuration; falling back to CandleProvider"
+                );
+                candle_fallback()
+            }
+        },
+        EmbeddingProviderKind::Candle => match provider_from_config(config, vault_path) {
+            Ok(provider) => provider,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Invalid Candle embedding configuration; using default CandleProvider"
+                );
+                candle_fallback()
+            }
+        },
+        EmbeddingProviderKind::OpenAiCompatible | EmbeddingProviderKind::Disabled => {
+            tracing::warn!(
+                provider = ?config.provider,
+                "Embedding provider kind is not active for EmbeddingManager; falling back to CandleProvider"
+            );
+            candle_fallback()
+        }
     }
 }
 
@@ -763,5 +848,36 @@ mod tests {
             assert_eq!(docs[1].len(), dim);
             assert_ne!(docs[0], docs[1]);
         }
+    }
+
+    #[test]
+    fn test_provider_from_config_selects_local_onnx_and_falls_back_when_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_dir = tmp.path().join("missing-onnx");
+
+        let cfg = EmbeddingConfig {
+            provider: EmbeddingProviderKind::LocalOnnx,
+            model_path: Some(missing_dir.clone()),
+            ..Default::default()
+        };
+
+        // Strict factory returns LocalOnnxProvider
+        let strict = provider_from_config(&cfg, tmp.path()).unwrap();
+        assert_eq!(strict.provider_id(), "local-onnx");
+        assert_eq!(strict.model_id(), "onnx-community/bge-small-en-v1.5-ONNX");
+        assert_eq!(strict.dim(), 384);
+        assert_eq!(strict.max_tokens(), 512);
+
+        // Fallback factory falls back to Candle when ONNX model files aren't installed
+        let fallback = provider_from_config_with_fallback(&cfg, tmp.path());
+        assert_eq!(fallback.provider_id(), CANDLE_PROVIDER_ID);
+
+        // Once ONNX model files exist, fallback factory selects LocalOnnxProvider
+        std::fs::create_dir_all(missing_dir.join("onnx")).unwrap();
+        std::fs::write(missing_dir.join("onnx/model_quantized.onnx"), b"stub").unwrap();
+        std::fs::write(missing_dir.join("tokenizer.json"), b"{}").unwrap();
+
+        let installed = provider_from_config_with_fallback(&cfg, tmp.path());
+        assert_eq!(installed.provider_id(), "local-onnx");
     }
 }
