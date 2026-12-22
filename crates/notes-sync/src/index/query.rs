@@ -20,6 +20,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use notes_core::frontmatter::parse_frontmatter;
 use notes_core::{ChunkConfig, chunk_note, parse_wiki_links_with_lines};
@@ -36,9 +38,9 @@ use crate::graph::{
 };
 use crate::index::fts::{FtsQueryMode, normalize_bm25_saturating};
 use crate::index::store::{
-    ChunkIndexInput, ChunkVectorMatrix, FtsChunkHit, IndexError, IndexStore, NoteIndexInput,
-    SectionIndexInput, SectionLinkInput, StoredChunkMeta, StoredNoteStat, content_hash_sha256_12,
-    dot_product,
+    ChunkIndexInput, ChunkVectorMatrix, FtsChunkHit, IndexError, IndexMeta, IndexStore,
+    NoteIndexInput, SectionIndexInput, SectionLinkInput, StagingGeneration, StoredChunkMeta,
+    StoredNoteStat, content_hash_sha256_12, dot_product,
 };
 use crate::tools::common::normalize_vault_path;
 
@@ -616,6 +618,63 @@ impl CachedIndexStore {
         self.cached_metadata = None;
     }
 
+    fn upsert_notes_batch(&mut self, notes: &[NoteIndexInput]) -> usize {
+        let mut written = 0usize;
+        for note in notes {
+            match self.store.upsert_note(note) {
+                Ok(()) => written += 1,
+                Err(err) => {
+                    tracing::warn!(
+                        path = %note.path,
+                        error = %err,
+                        "Failed to upsert note into IndexStore"
+                    );
+                }
+            }
+        }
+        if written > 0 {
+            self.invalidate_cache();
+        }
+        written
+    }
+
+    fn delete_note(&mut self, path: &str) -> Result<bool, IndexError> {
+        let deleted = self.store.delete_note(path)?;
+        self.invalidate_cache();
+        Ok(deleted)
+    }
+
+    fn delete_notes_batch(&mut self, paths: &[String]) -> Result<usize, IndexError> {
+        let mut deleted = 0usize;
+        for path in paths {
+            if self.store.delete_note(path)? {
+                deleted += 1;
+            }
+        }
+        if deleted > 0 {
+            self.invalidate_cache();
+        }
+        Ok(deleted)
+    }
+
+    fn commit_generation(
+        &mut self,
+        staging: StagingGeneration,
+        stale_gen_grace: Duration,
+    ) -> Result<(u64, usize), IndexError> {
+        let generation = self.store.commit_generation(staging, stale_gen_grace)?;
+        let new_dim = self.store.meta().dim;
+        self.invalidate_cache();
+        Ok((generation, new_dim))
+    }
+
+    fn replace_store(&mut self, new_store: IndexStore) -> usize {
+        let new_dim = new_store.meta().dim;
+        self.store = new_store;
+        self.invalidate_cache();
+        new_dim
+    }
+
     fn matrix_for_query(
         &mut self,
         needs_vectors: bool,
@@ -649,7 +708,7 @@ impl CachedIndexStore {
 #[derive(Clone)]
 pub struct IndexHandle {
     inner: Arc<std::sync::Mutex<CachedIndexStore>>,
-    dim: usize,
+    dim: Arc<AtomicUsize>,
     index_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -659,14 +718,14 @@ impl IndexHandle {
         let dim = store.meta().dim;
         Self {
             inner: Arc::new(std::sync::Mutex::new(CachedIndexStore::new(store))),
-            dim,
+            dim: Arc::new(AtomicUsize::new(dim)),
             index_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
-    /// Vector dimension recorded in the store's `IndexMeta`.
+    /// Vector dimension recorded in the active store's `IndexMeta`.
     pub fn dim(&self) -> usize {
-        self.dim
+        self.dim.load(Ordering::Acquire)
     }
 
     /// Acquire the single-flight indexing lock without blocking if another task
@@ -686,6 +745,32 @@ impl IndexHandle {
         let _guard = self.index_lock.lock().await;
     }
 
+    /// Read the active store's [`IndexMeta`] off the Tokio async worker thread.
+    pub async fn meta(&self) -> Result<IndexMeta, IndexError> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.store.meta().clone()
+        })
+        .await
+        .map_err(|e| IndexError::TaskJoin {
+            reason: format!("meta task failed: {e}"),
+        })
+    }
+
+    /// Read `(indexed_notes, indexed_chunks)` counts off the Tokio async worker thread.
+    pub async fn counts(&self) -> Result<(usize, usize), IndexError> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.store.count_notes_and_chunks()
+        })
+        .await
+        .map_err(|e| IndexError::TaskJoin {
+            reason: format!("counts task failed: {e}"),
+        })?
+    }
+
     /// List `(path, content_hash, mtime_ns, ...)` stats for all indexed notes
     /// off the Tokio async worker thread.
     pub async fn list_note_stats(&self) -> Result<Vec<StoredNoteStat>, IndexError> {
@@ -700,6 +785,26 @@ impl IndexHandle {
         })?
     }
 
+    /// Refresh `(mtime_ns, size_bytes)` for `content_hash`-matched notes off
+    /// the Tokio async worker thread without invalidating cached vectors.
+    pub async fn refresh_note_stats_batch(
+        &self,
+        updates: Vec<(String, i64, u64)>,
+    ) -> Result<usize, IndexError> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.store.refresh_note_stats_batch(&updates)
+        })
+        .await
+        .map_err(|e| IndexError::TaskJoin {
+            reason: format!("refresh_note_stats_batch task failed: {e}"),
+        })?
+    }
+
     /// Upsert a batch of notes off the Tokio async worker thread and invalidate
     /// the cached chunk matrix if at least one note was written.
     pub async fn upsert_notes_batch(&self, notes: Vec<NoteIndexInput>) -> Result<usize, IndexError> {
@@ -709,27 +814,110 @@ impl IndexHandle {
         let inner = Arc::clone(&self.inner);
         tokio::task::spawn_blocking(move || {
             let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-            let mut written = 0usize;
-            for note in &notes {
-                match guard.store.upsert_note(note) {
-                    Ok(()) => written += 1,
-                    Err(err) => {
-                        tracing::warn!(
-                            path = %note.path,
-                            error = %err,
-                            "Failed to upsert note into IndexStore"
-                        );
-                    }
-                }
-            }
-            if written > 0 {
-                guard.invalidate_cache();
-            }
-            Ok(written)
+            Ok(guard.upsert_notes_batch(&notes))
         })
         .await
         .map_err(|e| IndexError::TaskJoin {
             reason: format!("upsert_notes_batch task failed: {e}"),
+        })?
+    }
+
+    /// Delete a single note by vault-relative path off the Tokio async worker
+    /// thread and invalidate cached vectors/metadata.
+    pub async fn delete_note(&self, path: &str) -> Result<bool, IndexError> {
+        let normalized = normalize_vault_path(path);
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.delete_note(&normalized)
+        })
+        .await
+        .map_err(|e| IndexError::TaskJoin {
+            reason: format!("delete_note task failed: {e}"),
+        })?
+    }
+
+    /// Delete a batch of notes off the Tokio async worker thread and invalidate
+    /// cached vectors/metadata if at least one row was deleted.
+    pub async fn delete_notes_batch(&self, paths: Vec<String>) -> Result<usize, IndexError> {
+        if paths.is_empty() {
+            return Ok(0);
+        }
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.delete_notes_batch(&paths)
+        })
+        .await
+        .map_err(|e| IndexError::TaskJoin {
+            reason: format!("delete_notes_batch task failed: {e}"),
+        })?
+    }
+
+    /// Create a fresh [`StagingGeneration`] DB on disk while live queries keep
+    /// serving from the current generation.
+    pub async fn begin_rebuild_generation(
+        &self,
+        new_meta: IndexMeta,
+    ) -> Result<StagingGeneration, IndexError> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.store.begin_rebuild_generation(&new_meta)
+        })
+        .await
+        .map_err(|e| IndexError::TaskJoin {
+            reason: format!("begin_rebuild_generation task failed: {e}"),
+        })?
+    }
+
+    /// Atomically commit a populated [`StagingGeneration`], swap the active
+    /// SQLite connection and dimension, and invalidate cached vectors/metadata.
+    pub async fn commit_generation(
+        &self,
+        staging: StagingGeneration,
+        stale_gen_grace: Duration,
+    ) -> Result<u64, IndexError> {
+        let inner = Arc::clone(&self.inner);
+        let dim_atomic = Arc::clone(&self.dim);
+        tokio::task::spawn_blocking(move || {
+            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            let (generation, new_dim) = guard.commit_generation(staging, stale_gen_grace)?;
+            dim_atomic.store(new_dim, Ordering::Release);
+            Ok(generation)
+        })
+        .await
+        .map_err(|e| IndexError::TaskJoin {
+            reason: format!("commit_generation task failed: {e}"),
+        })?
+    }
+
+    /// Replace the underlying [`IndexStore`] atomically, updating `dim()` and
+    /// invalidating cached vectors/metadata.
+    pub async fn replace_store(&self, new_store: IndexStore) -> Result<(), IndexError> {
+        let inner = Arc::clone(&self.inner);
+        let dim_atomic = Arc::clone(&self.dim);
+        tokio::task::spawn_blocking(move || {
+            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            let new_dim = guard.replace_store(new_store);
+            dim_atomic.store(new_dim, Ordering::Release);
+        })
+        .await
+        .map_err(|e| IndexError::TaskJoin {
+            reason: format!("replace_store task failed: {e}"),
+        })
+    }
+
+    /// Checkpoint the active SQLite WAL off the Tokio async worker thread.
+    pub async fn checkpoint_wal(&self) -> Result<(), IndexError> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.store.checkpoint_wal()
+        })
+        .await
+        .map_err(|e| IndexError::TaskJoin {
+            reason: format!("checkpoint_wal task failed: {e}"),
         })?
     }
 
@@ -1227,6 +1415,7 @@ pub fn retrieve_with_matrix(
             scored,
             snapshot,
             request,
+            &explicit_seed_nodes,
             &explicit_whole_note_paths,
             &explicit_section_keys,
             &graph_ranked_addrs,
@@ -1307,10 +1496,15 @@ fn finalize_search_hits(
     results
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal finalizer receives already-resolved seed sets without allocating a wrapper struct"
+)]
 fn finalize_recommend_hits(
     mut scored: Vec<ScoredCandidate>,
     snapshot: &GraphSnapshot,
     request: &RetrievalRequest,
+    explicit_seed_nodes: &[ResolvedGraphNode],
     explicit_whole_note_paths: &HashSet<String>,
     explicit_section_keys: &HashSet<(String, String)>,
     top_graph_addrs: &HashSet<String>,
@@ -1350,6 +1544,22 @@ fn finalize_recommend_hits(
     // Build section-level exclusions from explicit section seeds + `request.exclude_sections`.
     let mut excluded_sections: HashSet<(String, String)> = explicit_section_keys.clone();
     let mut excluded_line_spans: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+
+    // Populate line-span exclusions for explicit section seeds too so oversized
+    // `>4,000`-token `#L<start>..<end>` chunks belonging to a seeded section are
+    // suppressed even when the caller didn't duplicate the seed in `exclude_sections`.
+    for &node in explicit_seed_nodes {
+        if let ResolvedGraphNode::Section(sec_node_id) = node
+            && let Some(sec) = snapshot.section_by_node_id(sec_node_id)
+            && let Some(note) = snapshot.note_by_id(sec.note_idx)
+        {
+            excluded_sections.insert((note.path.clone(), sec.section_id.clone()));
+            excluded_line_spans
+                .entry(note.path.clone())
+                .or_default()
+                .push((sec.start_line, sec.end_line));
+        }
+    }
 
     for sec_node_id in snapshot.resolve_exclude_sections(&request.exclude_sections) {
         if let Some(sec) = snapshot.section_by_node_id(sec_node_id)
@@ -3041,6 +3251,170 @@ mod tests {
         assert!(
             resp.results.iter().any(|h| h.path == "notes/neighbor.md"),
             "neighbor note should still be recommended"
+        );
+    }
+
+    /// N4b optional cleanup: `CachedIndexStore` cache reuse, invalidation on
+    /// `upsert_notes_batch` / `delete_note`, and `vectors.is_empty()` after
+    /// `load_chunk_metadata_only`.
+    #[test]
+    fn test_cached_index_store_reuse_invalidation_and_metadata_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = IndexMeta::v2(
+            dir.path().to_string_lossy(),
+            "test-provider",
+            "test-model",
+            "test-fp",
+            4,
+            1,
+            1,
+        );
+        let store = IndexStore::open(dir.path(), &meta).unwrap();
+        let mut cached = CachedIndexStore::new(store);
+
+        let note_a = build_note_index_input(
+            "plans/a.md",
+            "# Alpha\n\nFirst note content.\n",
+            Some(&[vec![1.0, 0.0, 0.0, 0.0]]),
+            4,
+            100,
+        );
+        assert_eq!(cached.upsert_notes_batch(&[note_a]), 1);
+
+        // 1. Metadata-only query populates `cached_metadata` with empty `vectors`.
+        let meta_mat_1 = cached.matrix_for_query(false).unwrap();
+        assert_eq!(meta_mat_1.chunks.len(), 1);
+        assert!(
+            meta_mat_1.vectors.is_empty(),
+            "load_chunk_metadata_only must leave vectors empty"
+        );
+        let meta_mat_2 = cached.matrix_for_query(false).unwrap();
+        assert!(
+            Arc::ptr_eq(&meta_mat_1, &meta_mat_2),
+            "repeated metadata-only queries must reuse cached Arc"
+        );
+
+        // 2. Semantic query populates `cached_vectors` and reuses it across both
+        //    semantic and subsequent metadata-only queries.
+        let vec_mat_1 = cached.matrix_for_query(true).unwrap();
+        assert_eq!(vec_mat_1.chunks.len(), 1);
+        assert_eq!(vec_mat_1.vectors.len(), 4);
+        assert!(cached.cached_metadata.is_none());
+
+        let vec_mat_2 = cached.matrix_for_query(true).unwrap();
+        assert!(
+            Arc::ptr_eq(&vec_mat_1, &vec_mat_2),
+            "repeated semantic queries must reuse cached_vectors Arc"
+        );
+        let meta_via_vec = cached.matrix_for_query(false).unwrap();
+        assert!(
+            Arc::ptr_eq(&vec_mat_1, &meta_via_vec),
+            "metadata-only query should reuse already-warm cached_vectors"
+        );
+
+        // 3. `upsert_notes_batch` invalidates the cache.
+        let note_b = build_note_index_input(
+            "plans/b.md",
+            "# Beta\n\nSecond note content.\n",
+            Some(&[vec![0.0, 1.0, 0.0, 0.0]]),
+            4,
+            200,
+        );
+        assert_eq!(cached.upsert_notes_batch(&[note_b]), 1);
+        assert!(cached.cached_vectors.is_none());
+        assert!(cached.cached_metadata.is_none());
+
+        let vec_mat_3 = cached.matrix_for_query(true).unwrap();
+        assert!(!Arc::ptr_eq(&vec_mat_1, &vec_mat_3));
+        assert_eq!(vec_mat_3.chunks.len(), 2);
+
+        // 4. `delete_note` invalidates the cache and removes the deleted note's chunks.
+        assert!(cached.delete_note("plans/a.md").unwrap());
+        assert!(cached.cached_vectors.is_none());
+        assert!(cached.cached_metadata.is_none());
+
+        let vec_mat_4 = cached.matrix_for_query(true).unwrap();
+        assert!(!Arc::ptr_eq(&vec_mat_3, &vec_mat_4));
+        assert_eq!(vec_mat_4.chunks.len(), 1);
+        assert_eq!(vec_mat_4.chunks[0].note_path, "plans/b.md");
+    }
+
+    /// N4b optional cleanup: standalone MCP caller passing an oversized section
+    /// seed (`seeds: ["plans/big.md#1.1"]`) WITHOUT duplicating it in
+    /// `exclude_sections` must NOT receive `#L<start>..<end>` chunks from that
+    /// seeded section back.
+    #[tokio::test]
+    async fn test_recommend_excludes_oversized_line_chunks_of_seeded_section_without_exclude_sections() {
+        // Build an oversized section (`>4,000` tokens -> >16,000 chars) so
+        // `chunk_note` emits `#L<start>..<end>` chunks with `section_id: None`.
+        let mut big_md = String::from(
+            "# Big Plan\n\nShort overview.\n\n## Oversized Seed Section\n\n",
+        );
+        for i in 0..420 {
+            big_md.push_str(&format!(
+                "Paragraph {i}: pagerank graph calibration details linking to [[plans/target]] and repeated context tokens to exceed four thousand tokens easily.\n\n"
+            ));
+        }
+        big_md.push_str("## Separate Sibling Section\n\nPagerank graph calibration notes in sibling section.\n");
+
+        let notes = [
+            ("plans/big.md", big_md.as_str()),
+            (
+                "plans/target.md",
+                "# Target Note\n\nPagerank graph calibration target note.\n",
+            ),
+        ];
+        let (_dir, store, snapshot, embeddings) = build_test_env(&notes).await;
+
+        // Verify precondition: `plans/big.md` actually produced `#L` chunks inside section `1.1`.
+        let matrix = store.load_chunk_metadata_only().unwrap();
+        let big_note_idx = snapshot.note_index("plans/big.md").unwrap();
+        let sec_node = snapshot.section_node_id(big_note_idx, "1.1").unwrap();
+        let (sec_start, sec_end) = {
+            let sec = snapshot.section_by_node_id(sec_node).unwrap();
+            (sec.start_line, sec.end_line)
+        };
+        let oversized_chunks_in_seed: Vec<_> = matrix
+            .chunks
+            .iter()
+            .filter(|c| {
+                c.note_path == "plans/big.md"
+                    && c.section_id.is_none()
+                    && !c.is_whole_note
+                    && c.start_line <= sec_end
+                    && c.end_line >= sec_start
+            })
+            .collect();
+        assert!(
+            !oversized_chunks_in_seed.is_empty(),
+            "test fixture must emit #L chunks inside oversized section 1.1"
+        );
+
+        // Pass ONLY `seeds: ["plans/big.md#1.1"]` — `exclude_sections` is EMPTY!
+        let mut req = RetrievalRequest::for_recommend("pagerank graph calibration");
+        req.seeds = vec!["plans/big.md#1.1".to_string()];
+        req.exclude_sections = Vec::new();
+        req.min_score = Some(0.20);
+        let resp = retrieve(&store, snapshot, Some(&embeddings), &req)
+            .await
+            .unwrap()
+            .into_recommend_response();
+
+        for hit in &resp.results {
+            if hit.path == "plans/big.md" {
+                let overlaps_seeded = hit.start_line <= sec_end && hit.end_line >= sec_start;
+                assert!(
+                    !overlaps_seeded,
+                    "oversized #L chunk {} overlapping seeded section 1.1 (L{}..{}) must be excluded even without exclude_sections",
+                    hit.address,
+                    sec_start,
+                    sec_end
+                );
+            }
+        }
+        assert!(
+            resp.results.iter().any(|h| h.path == "plans/target.md"),
+            "linked target note should still be recommended"
         );
     }
 }

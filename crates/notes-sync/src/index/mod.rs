@@ -3,6 +3,7 @@
 pub mod fts;
 pub mod query;
 pub mod store;
+pub mod worker;
 
 pub use fts::{
     BM25_HALF_SATURATION, FTS_COLUMN_WEIGHTS, FtsQueryMode, SanitizedFtsQuery, build_fts_query,
@@ -23,8 +24,13 @@ pub use query::{
 };
 pub use store::{
     ChunkIndexInput, ChunkVectorMatrix, DEFAULT_STALE_GEN_GRACE, FtsChunkHit, INDEX_SCHEMA_VERSION,
-    IndexError, IndexMeta, IndexStore, NoteIndexInput, SectionIndexInput, SectionLinkInput,
-    StagingGeneration, StoredChunkMeta, StoredNoteStat, StoredSection, StoredSectionLink,
-    VECTOR_DTYPE_F16, archive_legacy_json_cache, content_hash_sha256_12, decode_f16_to_f32,
-    dot_product, encode_f16_normalized, vault_index_dir,
+    IndexError, IndexMeta, IndexStore, LocalIndexStats, NoteIndexInput, SectionIndexInput,
+    SectionLinkInput, StagingGeneration, StoredChunkMeta, StoredNoteStat, StoredSection,
+    StoredSectionLink, VECTOR_DTYPE_F16, archive_legacy_json_cache, content_hash_sha256_12,
+    decode_f16_to_f32, dot_product, encode_f16_normalized, vault_index_dir,
+};
+pub use worker::{
+    DEFAULT_DEBOUNCE_WINDOW, DEFAULT_EMBED_BATCH_SIZE, INDEX_UPSERT_BATCH_SIZE, IndexState,
+    IndexStatus, IndexWorker, IndexWorkerConfig, IndexWorkerHandle, RebuildSummary,
+    build_expected_index_meta, rebuild_generation_into_store,
 };

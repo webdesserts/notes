@@ -38,6 +38,7 @@ sync-daemon = { path = "../sync-daemon", optional = true }
 
 # Async runtime
 tokio.workspace = true
+tokio-util.workspace = true
 
 # Serialization
 serde.workspace = true

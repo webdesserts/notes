@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use axum::http::StatusCode;
 use notes::config::{EmbeddingConfig, SearchConfig};
+use notes::index::{IndexStatus, IndexWorkerHandle};
 use serde_json::{Value, json};
 use sync_daemon::daemon::DaemonRunConfig;
 use sync_daemon::pair_api::DaemonControl;
@@ -128,6 +130,7 @@ pub struct RunningDaemon {
     pub control: Arc<DaemonControl>,
     shutdown: ShutdownController,
     mcp_task: JoinHandle<()>,
+    index_worker: Option<IndexWorkerHandle>,
     tray_task: JoinHandle<()>,
     pair_task: JoinHandle<()>,
     pub config: LaunchConfig,
@@ -172,11 +175,13 @@ impl DaemonHost {
         self.control_shutdown.clone()
     }
 
-    /// Daemon fields of `GET /status`.
+    /// Daemon fields of `GET /status` (including live `index` status from
+    /// [`IndexWorkerHandle`] when the MCP server is running).
     pub fn status_json(&self) -> Value {
         match self.running().as_ref() {
             Some(r) => {
                 let status = r.control.status_rx.borrow();
+                let index = r.index_worker.as_ref().map(|w| w.status());
                 json!({
                     "daemon_running": true,
                     "connection_state": format!("{:?}", status.state),
@@ -185,6 +190,7 @@ impl DaemonHost {
                     "mcp_listen": r.config.mcp_listen,
                     "relay_listen": r.config.relay_listen.is_some(),
                     "relay_url": r.config.advertised_relay_url,
+                    "index": index,
                 })
             }
             None => json!({
@@ -195,8 +201,30 @@ impl DaemonHost {
                 "mcp_listen": null,
                 "relay_listen": null,
                 "relay_url": null,
+                "index": null,
             }),
         }
+    }
+
+    /// Trigger a full generation rebuild + atomic swap on the running MCP
+    /// `IndexWorker` (`POST /index/rebuild`).
+    ///
+    /// Never holds `self.running` across an `.await`.
+    pub async fn rebuild_index(&self) -> Result<IndexStatus, (StatusCode, String)> {
+        let worker = {
+            let guard = self.running();
+            guard.as_ref().and_then(|r| r.index_worker.clone())
+        };
+        let Some(worker) = worker else {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "daemon or search index worker is not running".to_string(),
+            ));
+        };
+        worker
+            .rebuild()
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
     }
 
     pub async fn start(&self) -> Result<()> {
@@ -247,22 +275,36 @@ impl DaemonHost {
         .await?;
         let (token, control, done_rx) = daemon.into_parts();
 
-        // Shared notes MCP HTTP server, stopped with the daemon via a child token.
-        // A bind failure only logs a warning and leaves sync running.
+        // Shared notes MCP HTTP server + background IndexWorker, stopped with
+        // the daemon via a child CancellationToken so SQLite WAL flushes
+        // cleanly within `STOP_TIMEOUT = 5s`.
+        // An initialization or bind failure only logs a warning and leaves sync running.
         let mcp_token = token.child_token();
         let mcp_vault = config.vault_path.to_string_lossy().into_owned();
         let mcp_listen = config.mcp_listen.clone();
         let mcp_embeddings = config.embeddings.clone();
         let mcp_search = config.search.clone();
-        let mcp_task = tauri::async_runtime::spawn(async move {
-            info!("Notes MCP server: starting on http://{}/mcp", mcp_listen);
-            let shutdown = async move { mcp_token.cancelled().await };
-            let notes_config =
-                notes::Config::with_settings(&mcp_vault, mcp_embeddings, mcp_search);
-            if let Err(e) = notes::serve_http(notes_config, &mcp_listen, shutdown).await {
-                warn!("Notes MCP server on {} stopped: {}", mcp_listen, e);
-            }
-        });
+        let notes_config = notes::Config::with_settings(&mcp_vault, mcp_embeddings, mcp_search);
+        let (index_worker, mcp_task) =
+            match notes::SharedState::new_with_cancel(notes_config, mcp_token.clone()).await {
+                Ok(shared) => {
+                    let worker = shared.index_worker().clone();
+                    let task = tauri::async_runtime::spawn(async move {
+                        info!("Notes MCP server: starting on http://{}/mcp", mcp_listen);
+                        if let Err(e) =
+                            notes::serve_http_with_state(shared, &mcp_listen, mcp_token).await
+                        {
+                            warn!("Notes MCP server on {} stopped: {}", mcp_listen, e);
+                        }
+                    });
+                    (Some(worker), task)
+                }
+                Err(e) => {
+                    warn!("Notes MCP server failed to initialize shared state: {}", e);
+                    let task = tauri::async_runtime::spawn(async {});
+                    (None, task)
+                }
+            };
 
         let tray_task = tray_status::start(
             self.app.clone(),
@@ -275,6 +317,7 @@ impl DaemonHost {
             control: Arc::new(control),
             shutdown: ShutdownController { token, done_rx },
             mcp_task,
+            index_worker,
             tray_task,
             pair_task,
             config,

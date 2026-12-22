@@ -1,8 +1,9 @@
-//! File watcher for keeping the graph index and embeddings up to date.
+//! File watcher for keeping the graph index and background search index up to date.
 //!
-//! Watches the vault directory for changes to markdown files and updates
-//! the graph index and invalidates stale embeddings.
-//! Uses debouncing to batch rapid changes.
+//! Watches the vault directory for changes to markdown files, updates the
+//! two-tier [`GraphIndex`], and enqueues `Upsert`/`Delete` jobs onto
+//! [`IndexWorkerHandle`].
+//! Uses debouncing to batch rapid filesystem events.
 //!
 //! Note: The read whitelist is NOT invalidated by the file watcher. Instead,
 //! staleness is detected at write-time using content hash comparison. This
@@ -11,19 +12,19 @@
 //! - Self-edits (client's own writes don't invalidate their whitelist entry)
 //! - External edits (hash mismatch triggers re-read requirement)
 
-use notes_core::wiki_links::extract_linked_notes;
 use notify::RecommendedWatcher;
 use notify_debouncer_mini::{DebouncedEventKind, Debouncer, new_debouncer};
-use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::sync::{RwLock, mpsc};
 
-use crate::embeddings::EmbeddingManager;
 use crate::graph::GraphIndex;
+use crate::index::IndexWorkerHandle;
+use crate::tools::common::normalize_vault_path;
 
-/// Watches vault directory and updates graph index on file changes.
+/// Watches vault directory and updates graph + search indexes on file changes.
 pub struct VaultWatcher {
     _debouncer: Debouncer<RecommendedWatcher>,
 }
@@ -31,15 +32,17 @@ pub struct VaultWatcher {
 impl VaultWatcher {
     /// Start watching the vault directory.
     ///
-    /// Spawns a background task that listens for file system events and
-    /// updates the graph index and invalidates embeddings when markdown files change.
+    /// Spawns a background task that listens for file system events, updates
+    /// the graph index, and enqueues `Upsert`/`Delete` jobs on `index_worker`.
     pub fn start(
         vault_path: PathBuf,
         graph: Arc<RwLock<GraphIndex>>,
-        embeddings: Arc<EmbeddingManager>,
+        index_worker: IndexWorkerHandle,
     ) -> Result<Self, notify::Error> {
+        let canonical_vault_path =
+            std::fs::canonicalize(&vault_path).unwrap_or_else(|_| vault_path.clone());
         let (tx, rx) = mpsc::channel(100);
-        let vault_path_clone = vault_path.clone();
+        let watch_root = canonical_vault_path.clone();
 
         // Create debouncer that sends events to our channel
         let mut debouncer = new_debouncer(
@@ -59,15 +62,22 @@ impl VaultWatcher {
             },
         )?;
 
-        // Start watching the vault
+        // Start watching the canonicalized vault path so macOS FSEvents paths
+        // (`/private/var/...`) strip cleanly against `canonical_vault_path`.
         debouncer
             .watcher()
-            .watch(&vault_path, notify::RecursiveMode::Recursive)?;
+            .watch(&watch_root, notify::RecursiveMode::Recursive)?;
 
-        tracing::info!("Started file watcher for {}", vault_path.display());
+        tracing::info!("Started file watcher for {}", watch_root.display());
 
         // Spawn background task to process events
-        tokio::spawn(process_events(rx, vault_path_clone, graph, embeddings));
+        tokio::spawn(process_events(
+            rx,
+            vault_path,
+            canonical_vault_path,
+            graph,
+            index_worker,
+        ));
 
         Ok(Self {
             _debouncer: debouncer,
@@ -75,15 +85,45 @@ impl VaultWatcher {
     }
 }
 
-/// Process file system events and update the graph index and embeddings.
+/// Resolve a filesystem event path relative to the vault root (trying both the
+/// canonicalized vault root and the raw configured root). Returns `None` if the
+/// event path lies outside the vault.
+fn relative_vault_path<'a>(
+    event_path: &'a Path,
+    canonical_vault: &Path,
+    raw_vault: &Path,
+) -> Option<&'a Path> {
+    event_path
+        .strip_prefix(canonical_vault)
+        .ok()
+        .or_else(|| event_path.strip_prefix(raw_vault).ok())
+}
+
+/// Whether a **vault-relative** path contains any hidden dot-prefixed component
+/// (e.g., `.obsidian/`, `.git/`, `.trash/`, `.hidden.md`).
+///
+/// Inspects only the relative path so vaults living under dot-prefixed temp or
+/// config directories (e.g., `/tmp/.hidden_root/vault/note.md`) still deliver
+/// events normally.
+fn has_hidden_component(relative_path: &Path) -> bool {
+    relative_path.components().any(|c| {
+        matches!(
+            c,
+            Component::Normal(name) if name.to_string_lossy().starts_with('.')
+        )
+    })
+}
+
+/// Process file system events and update the graph index and background search worker.
 ///
 /// Uses mtime tracking to avoid infinite loops on Docker bind mounts where
 /// reading files can trigger additional filesystem events (atime updates).
 async fn process_events(
     mut rx: mpsc::Receiver<Vec<notify_debouncer_mini::DebouncedEvent>>,
     vault_path: PathBuf,
+    canonical_vault_path: PathBuf,
     graph: Arc<RwLock<GraphIndex>>,
-    embeddings: Arc<EmbeddingManager>,
+    index_worker: IndexWorkerHandle,
 ) {
     // Track file mtimes to detect real changes vs spurious events
     let mut mtime_cache: HashMap<PathBuf, SystemTime> = HashMap::new();
@@ -92,54 +132,38 @@ async fn process_events(
         for event in events {
             let path = &event.path;
 
-            // Skip hidden files and directories
-            if path
-                .components()
-                .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
-            {
+            let Some(relative_path) =
+                relative_vault_path(path, &canonical_vault_path, &vault_path)
+            else {
+                tracing::trace!(
+                    "Skipping {} - outside vault root {}",
+                    path.display(),
+                    canonical_vault_path.display()
+                );
+                continue;
+            };
+
+            // Skip hidden files and directories INSIDE the vault only
+            // (never rejecting vaults rooted under dot-prefixed ancestor dirs).
+            if has_hidden_component(relative_path) {
+                continue;
+            }
+
+            let relative_path_str = normalize_vault_path(&relative_path.to_string_lossy());
+            if relative_path_str.is_empty() {
                 continue;
             }
 
             match event.kind {
                 DebouncedEventKind::Any => {
-                    if path.exists() {
-                        // Check mtime BEFORE processing to avoid infinite loops
-                        let current_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-
-                        let cached_mtime = mtime_cache.get(path).copied();
-
-                        if current_mtime.is_some() && current_mtime == cached_mtime {
-                            tracing::trace!("Skipping {} - mtime unchanged", path.display());
-                            continue;
-                        }
-
-                        // Cache mtime BEFORE reading file (prevents race condition)
-                        if let Some(mtime) = current_mtime {
-                            mtime_cache.insert(path.clone(), mtime);
-                        }
-
-                        // Get relative path for embedding cache key
-                        let relative_path = path.strip_prefix(&vault_path).unwrap_or(path);
-                        let relative_path_str = relative_path.to_string_lossy().to_string();
-
-                        // Now process the file
-                        tracing::trace!("Processing {} - mtime changed", path.display());
-                        if let Err(e) = update_file(&vault_path, path, &graph).await {
-                            tracing::warn!("Failed to update index for {}: {}", path.display(), e);
-                        }
-                        // Invalidate stale embedding so it gets recomputed on next search
-                        embeddings.invalidate(&relative_path_str).await;
-                        tracing::debug!("Invalidated embedding for: {}", relative_path_str);
-                    } else {
-                        // File was deleted - clean up cache entry
-                        mtime_cache.remove(path);
-
-                        let relative_path = path.strip_prefix(&vault_path).unwrap_or(path);
-                        let relative_path_str = relative_path.to_string_lossy().to_string();
-
-                        remove_file(&vault_path, path, &graph).await;
-                        embeddings.invalidate(&relative_path_str).await;
-                    }
+                    process_watcher_path(
+                        path,
+                        &relative_path_str,
+                        &graph,
+                        &index_worker,
+                        &mut mtime_cache,
+                    )
+                    .await;
                     // Note: Read whitelist is NOT invalidated here. Staleness is detected
                     // at write-time via content hash comparison. This handles self-edits
                     // correctly (client's own writes don't block subsequent writes).
@@ -155,9 +179,66 @@ async fn process_events(
     }
 }
 
-/// Update the graph index for a single file.
+/// Process a single debounced vault-relative markdown path using async
+/// `symlink_metadata` (never following symlinks and never blocking Tokio
+/// worker threads). Regular files are upserted; `NotFound` triggers delete;
+/// symlinks and directories (e.g. `dir.md/`) are ignored.
+async fn process_watcher_path(
+    path: &Path,
+    relative_path_str: &str,
+    graph: &Arc<RwLock<GraphIndex>>,
+    index_worker: &IndexWorkerHandle,
+    mtime_cache: &mut HashMap<PathBuf, SystemTime>,
+) {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(meta) if meta.file_type().is_file() => {
+            // Check mtime BEFORE processing to avoid infinite loops
+            let current_mtime = meta.modified().ok();
+            let cached_mtime = mtime_cache.get(path).copied();
+
+            if current_mtime.is_some() && current_mtime == cached_mtime {
+                tracing::trace!("Skipping {} - mtime unchanged", path.display());
+                return;
+            }
+
+            // Cache mtime BEFORE reading file (prevents race condition)
+            if let Some(mtime) = current_mtime {
+                mtime_cache.insert(path.to_path_buf(), mtime);
+            }
+
+            // Now process the file
+            tracing::trace!("Processing {} - mtime changed", path.display());
+            if let Err(e) = update_file(relative_path_str, path, graph).await {
+                tracing::warn!("Failed to update index for {}: {}", path.display(), e);
+            }
+            index_worker.enqueue_upsert(relative_path_str);
+            tracing::debug!("Enqueued search index upsert for: {}", relative_path_str);
+        }
+        Ok(_) => {
+            // Ignore symlinks (preventing outside-vault escapes) and directories
+            // such as `dir.md/`.
+            tracing::debug!(
+                "Ignoring non-regular-file path in watcher: {}",
+                path.display()
+            );
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // File was deleted or renamed away - clean up cache entry
+            mtime_cache.remove(path);
+
+            remove_file(relative_path_str, path, graph).await;
+            index_worker.enqueue_delete(relative_path_str);
+            tracing::debug!("Enqueued search index delete for: {}", relative_path_str);
+        }
+        Err(e) => {
+            tracing::warn!("Failed to stat {} in watcher: {}", path.display(), e);
+        }
+    }
+}
+
+/// Update the graph index (including two-tier section CSR snapshot) for a single file.
 async fn update_file(
-    vault_path: &Path,
+    relative_path: &str,
     file_path: &Path,
     graph: &Arc<RwLock<GraphIndex>>,
 ) -> Result<(), std::io::Error> {
@@ -170,56 +251,97 @@ async fn update_file(
         .unwrap_or_default()
         .to_string();
 
-    // Get relative path from vault root
-    let relative_path = file_path
-        .strip_prefix(vault_path)
-        .unwrap_or(file_path)
-        .to_path_buf();
-
-    // Extract linked notes
-    let linked_notes = extract_linked_notes(&content);
-    let links: HashSet<String> = linked_notes.into_iter().collect();
-
-    // Update the graph
     let mut graph = graph.write().await;
-    graph.update_note(&note_name, relative_path.clone(), links);
+    graph.update_note_content(&note_name, PathBuf::from(relative_path), &content);
 
-    tracing::debug!("Updated index for: {}", relative_path.display());
+    tracing::debug!("Updated graph index for: {}", relative_path);
 
     Ok(())
 }
 
 /// Remove a file from the graph index.
-async fn remove_file(vault_path: &Path, file_path: &Path, graph: &Arc<RwLock<GraphIndex>>) {
+async fn remove_file(
+    relative_path: &str,
+    file_path: &Path,
+    graph: &Arc<RwLock<GraphIndex>>,
+) {
     let note_name = file_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_string();
 
-    let relative_path = file_path.strip_prefix(vault_path).unwrap_or(file_path);
-
     if !note_name.is_empty() {
         let mut graph = graph.write().await;
-        graph.remove_note(&note_name, relative_path);
-        tracing::debug!("Removed from index: {}", relative_path.display());
+        graph.remove_note(&note_name, Path::new(relative_path));
+        tracing::debug!("Removed from graph index: {}", relative_path);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::embeddings::EmbeddingManager;
+    use crate::index::{
+        IndexHandle, IndexStore, IndexWorker, IndexWorkerConfig, build_expected_index_meta,
+    };
     use std::fs;
     use tempfile::TempDir;
+    use tokio_util::sync::CancellationToken;
+
+    async fn spawn_test_worker(
+        vault: &Path,
+        index_dir: &Path,
+    ) -> (IndexHandle, IndexWorkerHandle) {
+        let embeddings = Arc::new(EmbeddingManager::disabled(vault));
+        let meta = build_expected_index_meta(vault, &embeddings);
+        let store = IndexStore::open(index_dir, &meta).unwrap();
+        let handle = IndexHandle::new(store);
+        let guard = handle.lock_indexing().await;
+        let worker = IndexWorker::spawn(
+            vault.to_path_buf(),
+            handle.clone(),
+            embeddings,
+            IndexWorkerConfig {
+                debounce_window: Duration::from_millis(50),
+                ..IndexWorkerConfig::default()
+            },
+            CancellationToken::new(),
+            guard,
+        );
+        handle.wait_for_indexing().await;
+        (handle, worker)
+    }
+
+    #[test]
+    fn test_has_hidden_component_checks_relative_path_only() {
+        let vault = Path::new("/tmp/.hidden_root/vault");
+        let visible = Path::new("/tmp/.hidden_root/vault/plans/note.md");
+        let hidden_dir = Path::new("/tmp/.hidden_root/vault/.obsidian/workspace.md");
+        let hidden_file = Path::new("/tmp/.hidden_root/vault/plans/.draft.md");
+
+        let rel_visible = relative_vault_path(visible, vault, vault).unwrap();
+        assert!(!has_hidden_component(rel_visible));
+
+        let rel_hidden_dir = relative_vault_path(hidden_dir, vault, vault).unwrap();
+        assert!(has_hidden_component(rel_hidden_dir));
+
+        let rel_hidden_file = relative_vault_path(hidden_file, vault, vault).unwrap();
+        assert!(has_hidden_component(rel_hidden_file));
+    }
 
     #[tokio::test]
     async fn test_watcher_starts_successfully() {
         let temp_dir = TempDir::new().unwrap();
+        let vault = temp_dir.path().join("vault");
+        let index_dir = temp_dir.path().join("index");
+        fs::create_dir_all(&vault).unwrap();
         let graph = Arc::new(RwLock::new(GraphIndex::new()));
-        let embeddings = Arc::new(EmbeddingManager::new(temp_dir.path()));
+        let (_index, worker) = spawn_test_worker(&vault, &index_dir).await;
 
-        let watcher = VaultWatcher::start(temp_dir.path().to_path_buf(), graph, embeddings);
+        let watcher = VaultWatcher::start(vault, graph, worker.clone());
         assert!(watcher.is_ok());
+        worker.shutdown().await;
     }
 
     #[tokio::test]
@@ -230,12 +352,9 @@ mod tests {
 
         let graph = Arc::new(RwLock::new(GraphIndex::new()));
 
-        update_file(temp_dir.path(), &file_path, &graph)
-            .await
-            .unwrap();
+        update_file("test.md", &file_path, &graph).await.unwrap();
 
         let graph = graph.read().await;
-        // get_forward_links now takes a path
         let links = graph.get_forward_links("test.md").unwrap();
         assert!(links.contains("Note A"));
         assert!(links.contains("Note B"));
@@ -264,11 +383,129 @@ mod tests {
             assert!(g.get_forward_links("test.md").is_some());
         }
 
-        // Remove it - now takes vault_path as well
-        remove_file(temp_dir.path(), &file_path, &graph).await;
+        remove_file("test.md", &file_path, &graph).await;
 
         // Verify it's gone
         let g = graph.read().await;
         assert!(g.get_forward_links("test.md").is_none());
+    }
+
+    /// Deliverable 3 & Verification #3: Watcher delivers live events under a
+    /// dot-prefixed `TempDir` (e.g. `.hidden_root/vault/note.md`) while still
+    /// ignoring `.obsidian/` inside `relative_path`.
+    #[tokio::test]
+    async fn test_watcher_delivers_events_under_dot_prefixed_root_and_ignores_obsidian() {
+        let temp_dir = TempDir::new().unwrap();
+        let vault = temp_dir.path().join(".hidden_root").join("vault");
+        let index_dir = temp_dir.path().join("index");
+        fs::create_dir_all(vault.join(".obsidian")).unwrap();
+
+        let graph = Arc::new(RwLock::new(GraphIndex::new()));
+        let (index, worker) = spawn_test_worker(&vault, &index_dir).await;
+
+        let _watcher = VaultWatcher::start(vault.clone(), graph.clone(), worker.clone()).unwrap();
+
+        // Give OS watcher a brief moment to settle registration.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Write both a hidden `.obsidian/secret.md` (must be ignored) and a visible `note.md`.
+        fs::write(vault.join(".obsidian/secret.md"), "# Secret\n\nIgnored.\n").unwrap();
+        fs::write(vault.join("note.md"), "# Visible\n\nLinks to [[Target]].\n").unwrap();
+
+        // Poll up to 4s for notify debouncer (500ms) + worker debounce (50ms).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        let mut saw_note = false;
+        while tokio::time::Instant::now() < deadline {
+            let stats = index.list_note_stats().await.unwrap();
+            if stats.iter().any(|s| s.path == "note.md") {
+                saw_note = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            saw_note,
+            "watcher must deliver create event for note.md even under dot-prefixed ancestor `.hidden_root`"
+        );
+
+        let stats = index.list_note_stats().await.unwrap();
+        assert!(
+            !stats.iter().any(|s| s.path.contains(".obsidian")),
+            ".obsidian/ files inside relative_path must still be ignored"
+        );
+        {
+            let g = graph.read().await;
+            let links = g.get_forward_links("note.md").expect("graph updated");
+            assert!(links.contains("Target"));
+            assert!(g.get_forward_links(".obsidian/secret.md").is_none());
+        }
+
+        // Delete `note.md` and verify watcher removes it from both graph and SQLite index.
+        fs::remove_file(vault.join("note.md")).unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        let mut saw_deleted = false;
+        while tokio::time::Instant::now() < deadline {
+            let stats = index.list_note_stats().await.unwrap();
+            if !stats.iter().any(|s| s.path == "note.md") {
+                saw_deleted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(saw_deleted, "watcher must propagate delete to IndexWorker");
+        assert!(graph.read().await.get_forward_links("note.md").is_none());
+
+        worker.shutdown().await;
+    }
+
+    /// Blocker 3 regression: `process_watcher_path` uses async `symlink_metadata`
+    /// and ignores symlinks pointing to outside `.md` files as well as
+    /// directories named `dir.md/` (never indexing either into GraphIndex or SQLite).
+    #[tokio::test]
+    async fn test_watcher_ignores_symlinks_and_md_directories() {
+        let temp_dir = TempDir::new().unwrap();
+        let vault = temp_dir.path().join("vault");
+        let index_dir = temp_dir.path().join("index");
+        let outside = temp_dir.path().join("outside_secret.md");
+        fs::create_dir_all(vault.join("dir.md")).unwrap();
+        fs::write(&outside, "# Secret\n\nLinks to [[OutsideTarget]].\n").unwrap();
+        let symlink_path = vault.join("escape.md");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &symlink_path).unwrap();
+
+        let graph = Arc::new(RwLock::new(GraphIndex::new()));
+        let (index, worker) = spawn_test_worker(&vault, &index_dir).await;
+        let mut mtime_cache = HashMap::new();
+
+        #[cfg(unix)]
+        process_watcher_path(&symlink_path, "escape.md", &graph, &worker, &mut mtime_cache).await;
+        process_watcher_path(
+            &vault.join("dir.md"),
+            "dir.md",
+            &graph,
+            &worker,
+            &mut mtime_cache,
+        )
+        .await;
+        worker.flush().await;
+
+        {
+            let g = graph.read().await;
+            assert!(
+                g.get_forward_links("escape.md").is_none(),
+                "symlink to outside .md must never be indexed into GraphIndex"
+            );
+            assert!(
+                g.get_forward_links("dir.md").is_none(),
+                "dir.md/ directory must never be indexed into GraphIndex"
+            );
+        }
+        let stats = index.list_note_stats().await.unwrap();
+        assert!(
+            stats.is_empty(),
+            "symlink and dir.md/ must never be indexed into SQLite; got {stats:?}"
+        );
+
+        worker.shutdown().await;
     }
 }

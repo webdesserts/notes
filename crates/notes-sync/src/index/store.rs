@@ -43,6 +43,7 @@ const INDEX_LOCK_FILE: &str = "index.lock";
 const LEGACY_CACHE_FILENAMES: &[&str] = &[
     "memory-embedding-cache-v1.json",
     "embedding-cache.json",
+    ".embeddings-cache.json",
 ];
 
 /// Typed error surface for the SQLite index store.
@@ -123,6 +124,21 @@ impl IndexMeta {
             && self.dim == other.dim
             && self.chunker_version == other.chunker_version
             && self.prompt_version == other.prompt_version
+    }
+
+    /// Whether `other` has compatible schema, chunker, and prompt versions (and
+    /// a non-zero embedding dimension), ignoring provider/model/fingerprint/dim
+    /// differences.
+    ///
+    /// Used when opening an existing generation *before* lazy embedding provider
+    /// initialization (`model_fingerprint() == None`) so warm generations are
+    /// reused intact until `IndexWorker` performs the authoritative post-init
+    /// compatibility check.
+    pub fn is_structurally_compatible_with(&self, other: &Self) -> bool {
+        self.schema_version == other.schema_version
+            && self.chunker_version == other.chunker_version
+            && self.prompt_version == other.prompt_version
+            && self.dim > 0
     }
 }
 
@@ -279,6 +295,16 @@ pub struct FtsChunkHit {
     pub matched_terms: Vec<String>,
 }
 
+/// Lightweight metadata & row counts read directly from an on-disk SQLite index
+/// directory without creating or mutating any generation files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalIndexStats {
+    pub meta: IndexMeta,
+    pub db_path: PathBuf,
+    pub indexed_notes: usize,
+    pub indexed_chunks: usize,
+}
+
 /// Handle to a background staging generation DB prior to atomic pointer flip.
 pub struct StagingGeneration {
     generation: u64,
@@ -296,6 +322,11 @@ impl StagingGeneration {
     /// Path to the staging SQLite file on disk.
     pub fn db_path(&self) -> &Path {
         &self.db_path
+    }
+
+    /// Metadata recorded in this staging generation.
+    pub fn meta(&self) -> &IndexMeta {
+        &self.meta
     }
 
     /// Upsert a note into the staging generation prior to [`IndexStore::commit_generation`].
@@ -336,11 +367,48 @@ impl IndexStore {
         )
     }
 
+    /// Open an existing active generation if its schema, chunker, and prompt
+    /// versions match `fallback_meta` (ignoring provider/model/fingerprint/dim),
+    /// otherwise create a fresh generation seeded from `fallback_meta`.
+    ///
+    /// Use this before lazy embedding providers have initialized (when
+    /// `model_fingerprint()` is `None`) so restarts and concurrent processes
+    /// never clobber a warm generation before `IndexWorker` runs the
+    /// authoritative post-init compatibility check.
+    pub fn open_existing_or_create(
+        index_dir: &Path,
+        fallback_meta: &IndexMeta,
+    ) -> Result<Self, IndexError> {
+        Self::open_with_mode(
+            index_dir,
+            fallback_meta,
+            DEFAULT_STALE_GEN_GRACE,
+            DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
+            OpenMode::ReuseStructurallyValid,
+        )
+    }
+
     fn open_with_grace_and_timeout(
         index_dir: &Path,
         expected_meta: &IndexMeta,
         stale_gen_grace: Duration,
         busy_timeout_ms: u32,
+    ) -> Result<Self, IndexError> {
+        Self::open_with_mode(
+            index_dir,
+            expected_meta,
+            stale_gen_grace,
+            busy_timeout_ms,
+            OpenMode::Strict,
+        )
+    }
+
+    fn open_with_mode(
+        index_dir: &Path,
+        expected_meta: &IndexMeta,
+        stale_gen_grace: Duration,
+        busy_timeout_ms: u32,
+        mode: OpenMode,
     ) -> Result<Self, IndexError> {
         if expected_meta.dim == 0 {
             return Err(IndexError::InvalidMeta {
@@ -360,7 +428,16 @@ impl IndexStore {
                 set_private_file_perms(&db_path)?;
                 match open_sqlite_connection_with_timeout(&db_path, busy_timeout_ms) {
                     Ok(conn) => match read_meta(&conn) {
-                        Ok(Some(existing_meta)) if existing_meta.is_compatible_with(expected_meta) => {
+                        Ok(Some(existing_meta))
+                            if match mode {
+                                OpenMode::Strict => {
+                                    existing_meta.is_compatible_with(expected_meta)
+                                }
+                                OpenMode::ReuseStructurallyValid => {
+                                    existing_meta.is_structurally_compatible_with(expected_meta)
+                                }
+                            } =>
+                        {
                             let _ = cleanup_stale_generations_locked(
                                 index_dir,
                                 gen_num,
@@ -503,6 +580,46 @@ impl IndexStore {
             })?);
         }
         Ok(out)
+    }
+
+    /// Refresh `(mtime_ns, size_bytes)` for notes whose `content_hash` matched
+    /// unchanged content on disk (e.g. after `touch` or `git checkout`), so
+    /// subsequent warm startups skip reading and re-hashing them.
+    pub fn refresh_note_stats_batch(
+        &mut self,
+        updates: &[(String, i64, u64)],
+    ) -> Result<usize, IndexError> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction().map_err(|source| IndexError::Sqlite {
+            context: "begin refresh_note_stats_batch transaction",
+            source,
+        })?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx
+                .prepare("UPDATE notes SET mtime_ns = ?2, size_bytes = ?3 WHERE path = ?1")
+                .map_err(|source| IndexError::Sqlite {
+                    context: "prepare refresh_note_stats_batch",
+                    source,
+                })?;
+            for (path, mtime_ns, size_bytes) in updates {
+                let size_i64 = i64::try_from(*size_bytes).unwrap_or(i64::MAX);
+                let rows = stmt
+                    .execute(params![path, mtime_ns, size_i64])
+                    .map_err(|source| IndexError::Sqlite {
+                        context: "execute refresh_note_stats_batch",
+                        source,
+                    })?;
+                updated += rows;
+            }
+        }
+        tx.commit().map_err(|source| IndexError::Sqlite {
+            context: "commit refresh_note_stats_batch transaction",
+            source,
+        })?;
+        Ok(updated)
     }
 
     /// List all persisted outline sections across the vault.
@@ -1059,6 +1176,76 @@ impl IndexStore {
         let _lock = IndexFileLock::acquire_exclusive(&self.index_dir)?;
         cleanup_stale_generations_locked(&self.index_dir, self.meta.generation, grace)
     }
+
+    /// Return `(indexed_notes, indexed_chunks)` counts from the active generation DB.
+    pub fn count_notes_and_chunks(&self) -> Result<(usize, usize), IndexError> {
+        count_notes_and_chunks_in_conn(&self.conn)
+    }
+
+    /// Checkpoint the active SQLite WAL so pending frames are flushed cleanly to
+    /// the main database file (called during graceful shutdown).
+    pub fn checkpoint_wal(&self) -> Result<(), IndexError> {
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|source| IndexError::Sqlite {
+                context: "checkpoint WAL on shutdown",
+                source,
+            })?;
+        Ok(())
+    }
+
+    /// Inspect an on-disk index directory without creating directories, acquiring
+    /// write locks, or bumping generations. Returns `Ok(None)` when no active
+    /// generation exists yet.
+    pub fn inspect(index_dir: &Path) -> Result<Option<LocalIndexStats>, IndexError> {
+        if !index_dir.is_dir() {
+            return Ok(None);
+        }
+        let Some((_, filename)) = read_current_pointer(index_dir)? else {
+            return Ok(None);
+        };
+        let db_path = index_dir.join(&filename);
+        if !db_path.is_file() {
+            return Ok(None);
+        }
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&db_path, flags).map_err(|source| {
+            IndexError::Sqlite {
+                context: "open SQLite index read-only for inspection",
+                source,
+            }
+        })?;
+        let _ = conn.busy_timeout(Duration::from_millis(u64::from(
+            DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
+        )));
+        let Some(meta) = read_meta(&conn)? else {
+            return Ok(None);
+        };
+        let (indexed_notes, indexed_chunks) = count_notes_and_chunks_in_conn(&conn)?;
+        Ok(Some(LocalIndexStats {
+            meta,
+            db_path,
+            indexed_notes,
+            indexed_chunks,
+        }))
+    }
+}
+
+fn count_notes_and_chunks_in_conn(conn: &Connection) -> Result<(usize, usize), IndexError> {
+    let notes_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM notes", [], |row| row.get(0))
+        .map_err(|source| IndexError::Sqlite {
+            context: "count notes",
+            source,
+        })?;
+    let chunks_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM chunks", [], |row| row.get(0))
+        .map_err(|source| IndexError::Sqlite {
+            context: "count chunks",
+            source,
+        })?;
+    Ok((notes_count.max(0) as usize, chunks_count.max(0) as usize))
 }
 
 /// Compute the 12-char lowercase hex SHA-256 content hash matching Autonomy's
@@ -1198,6 +1385,12 @@ pub fn archive_legacy_json_cache(
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenMode {
+    Strict,
+    ReuseStructurallyValid,
+}
 
 fn copy_archive_cross_device(
     src: &Path,

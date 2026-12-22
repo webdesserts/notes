@@ -22,6 +22,13 @@ pub struct UpdateFrontmatterResponse {
 ///
 /// Reads the existing note, merges the frontmatter updates, and writes back.
 /// Requires content_hash from a previous ReadNote call.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "convenience wrapper used by unit tests; MemoryServer resolves URI before calling execute_resolved"
+    )
+)]
 pub async fn execute<S: Storage>(
     storage: &S,
     graph: &GraphIndex,
@@ -33,7 +40,19 @@ pub async fn execute<S: Storage>(
     let (uri, exists) = resolve_note_uri(storage, graph, note)
         .await
         .map_err(|e| ErrorData::internal_error(format!("Failed to resolve note: {}", e), None))?;
+    execute_resolved(storage, note, uri, exists, updates, content_hash).await
+}
 
+/// Execute `UpdateFrontmatter` after the caller has already resolved `(uri, exists)`
+/// and dropped any `GraphIndex` read lock.
+pub async fn execute_resolved<S: Storage>(
+    storage: &S,
+    note: &str,
+    uri: String,
+    exists: bool,
+    updates: HashMap<String, JsonValue>,
+    content_hash: &str,
+) -> Result<CallToolResult, ErrorData> {
     if !exists {
         return Err(ErrorData::invalid_params(
             format!("Note not found: {}", note),
