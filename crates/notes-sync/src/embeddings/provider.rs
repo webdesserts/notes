@@ -17,7 +17,7 @@ use crate::config::{EmbeddingConfig, EmbeddingProviderKind};
 
 #[cfg(not(feature = "embedded-model"))]
 use super::download::download_model;
-use super::models::find_onnx_model_files;
+use super::models::find_onnx_model_files_for_model;
 use super::onnx::LocalOnnxProvider;
 
 /// Provider identifier for the built-in pure-Rust Candle backend.
@@ -538,14 +538,20 @@ pub fn provider_from_config_with_fallback(
 
     match config.provider {
         EmbeddingProviderKind::LocalOnnx => match LocalOnnxProvider::from_config(config) {
-            Ok(provider) if find_onnx_model_files(provider.model_location()).is_some() => {
+            Ok(provider)
+                if find_onnx_model_files_for_model(
+                    provider.model_id(),
+                    provider.model_location(),
+                )
+                .is_some() =>
+            {
                 Arc::new(provider)
             }
             Ok(provider) => {
                 tracing::warn!(
                     model_id = provider.model_id(),
                     path = %provider.model_location().display(),
-                    "Local ONNX model not found; falling back to CandleProvider. \
+                    "Local ONNX model not found or incomplete; falling back to CandleProvider. \
                      Run `notes models download {}` to install local ONNX weights.",
                     provider.model_id()
                 );
@@ -923,12 +929,52 @@ mod tests {
         let fallback = provider_from_config_with_fallback(&cfg, tmp.path());
         assert_eq!(fallback.provider_id(), CANDLE_PROVIDER_ID);
 
-        // Once ONNX model files exist, fallback factory selects LocalOnnxProvider
+        // Once all required ONNX model files exist, fallback factory selects LocalOnnxProvider
         std::fs::create_dir_all(missing_dir.join("onnx")).unwrap();
         std::fs::write(missing_dir.join("onnx/model_quantized.onnx"), b"stub").unwrap();
+        std::fs::write(
+            missing_dir.join("onnx/model_quantized.onnx_data"),
+            b"weights",
+        )
+        .unwrap();
         std::fs::write(missing_dir.join("tokenizer.json"), b"{}").unwrap();
+        std::fs::write(missing_dir.join("config.json"), b"{}").unwrap();
 
         let installed = provider_from_config_with_fallback(&cfg, tmp.path());
         assert_eq!(installed.provider_id(), "local-onnx");
+    }
+
+    #[test]
+    fn test_provider_from_config_with_fallback_falls_back_when_onnx_data_missing_or_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let partial_dir = tmp.path().join("partial-onnx");
+        std::fs::create_dir_all(partial_dir.join("onnx")).unwrap();
+        std::fs::write(partial_dir.join("onnx/model_quantized.onnx"), b"stub").unwrap();
+        std::fs::write(partial_dir.join("tokenizer.json"), b"{}").unwrap();
+        std::fs::write(partial_dir.join("config.json"), b"{}").unwrap();
+
+        let cfg = EmbeddingConfig {
+            provider: EmbeddingProviderKind::LocalOnnx,
+            model_path: Some(partial_dir.clone()),
+            ..Default::default()
+        };
+
+        // Missing external weights sidecar -> falls back to CandleProvider
+        let missing_data = provider_from_config_with_fallback(&cfg, tmp.path());
+        assert_eq!(missing_data.provider_id(), CANDLE_PROVIDER_ID);
+
+        // 0-byte external weights sidecar -> still falls back to CandleProvider
+        std::fs::write(partial_dir.join("onnx/model_quantized.onnx_data"), b"").unwrap();
+        let empty_data = provider_from_config_with_fallback(&cfg, tmp.path());
+        assert_eq!(empty_data.provider_id(), CANDLE_PROVIDER_ID);
+
+        // Non-empty external weights sidecar -> selects LocalOnnxProvider
+        std::fs::write(
+            partial_dir.join("onnx/model_quantized.onnx_data"),
+            b"weights",
+        )
+        .unwrap();
+        let complete = provider_from_config_with_fallback(&cfg, tmp.path());
+        assert_eq!(complete.provider_id(), "local-onnx");
     }
 }

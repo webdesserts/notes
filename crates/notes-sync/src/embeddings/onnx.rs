@@ -24,7 +24,7 @@ use crate::config::{
     EmbeddingConfig,
 };
 
-use super::models::{find_onnx_model_files, resolve_model_location};
+use super::models::{find_onnx_model_files_for_model, resolve_model_location};
 use super::provider::{EmbeddingError, EmbeddingProvider, override_tokenizer_max_length};
 
 /// Provider identifier for the local ONNX Runtime backend.
@@ -458,9 +458,9 @@ fn load_onnx_state(
     max_tokens: usize,
     query_prefix: Option<&str>,
 ) -> Result<OnnxState, EmbeddingError> {
-    let files = find_onnx_model_files(location).ok_or_else(|| {
+    let files = find_onnx_model_files_for_model(model_id, location).ok_or_else(|| {
         EmbeddingError::ModelLoad(format!(
-            "local ONNX model `{model_id}` not found at `{}`. \
+            "local ONNX model `{model_id}` not found or incomplete at `{}`. \
              Run `notes models download {model_id}` (or `notes models download`) to install it locally.",
             location.display()
         ))
@@ -863,6 +863,28 @@ mod tests {
         assert_eq!(provider.query_prefix(), Some(BGE_QUERY_PREFIX));
         assert!(provider.model_fingerprint().is_none());
 
+        let err = provider.initialize().await.unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            matches!(err, EmbeddingError::ModelLoad(_)),
+            "expected ModelLoad, got {err:?}"
+        );
+        assert!(
+            msg.contains("notes models download"),
+            "expected actionable `notes models download` hint, got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_onnx_data_returns_actionable_download_hint() {
+        let tmp = TempDir::new().unwrap();
+        let partial_dir = tmp.path().join("partial-onnx");
+        fs::create_dir_all(partial_dir.join("onnx")).unwrap();
+        fs::write(partial_dir.join("onnx/model_quantized.onnx"), b"stub").unwrap();
+        fs::write(partial_dir.join("tokenizer.json"), b"{}").unwrap();
+        fs::write(partial_dir.join("config.json"), b"{}").unwrap();
+
+        let provider = LocalOnnxProvider::new(DEFAULT_ONNX_MODEL_ID, partial_dir, 512, 16).unwrap();
         let err = provider.initialize().await.unwrap_err();
         let msg = err.to_string();
         assert!(
