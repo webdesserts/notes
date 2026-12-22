@@ -88,6 +88,7 @@
 //! is missing (cascading one level per missing segment, capped at level 6),
 //! and splices the new leaf in as that ancestor's last child.
 
+pub mod autonomy_outline;
 pub mod create;
 pub mod heading;
 pub mod outline;

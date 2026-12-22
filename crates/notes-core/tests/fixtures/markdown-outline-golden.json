@@ -1,0 +1,834 @@
+{
+  "schema_version": 1,
+  "generator": "autonomy/@active-context/folding buildOutline + @active-context/contracts preambleRange",
+  "cases": [
+    {
+      "name": "frontmatter_with_comments_and_headings",
+      "content": "---\n# YAML comment looks like H1\ntitle: Unified Search\ntags:\n  - search\n---\nIntro line before first heading.\n\n# Overview\nBody text.\n## Details\nMore text.\n",
+      "totalLines": 13,
+      "preamble": {
+        "startLine": 1,
+        "endLine": 8
+      },
+      "headings": [
+        {
+          "id": "1",
+          "level": 1,
+          "title": "Overview",
+          "headingPath": [
+            "Overview"
+          ],
+          "startLine": 9,
+          "endLine": 10,
+          "childCount": 1
+        },
+        {
+          "id": "1.1",
+          "level": 2,
+          "title": "Details",
+          "headingPath": [
+            "Overview",
+            "Details"
+          ],
+          "startLine": 11,
+          "endLine": 13,
+          "childCount": 0
+        }
+      ]
+    },
+    {
+      "name": "frontmatter_only",
+      "content": "---\ntitle: Only Frontmatter\n# comment\n---\n",
+      "totalLines": 5,
+      "preamble": {
+        "startLine": 1,
+        "endLine": 5
+      },
+      "headings": []
+    },
+    {
+      "name": "atx_all_levels_and_normalization",
+      "content": "# One\n## Two\n### Three\n#### Four\n##### Five\n###### Six\n####### Not Seven\n#inline-tag\n#\n# \n## ##\n## Heading ##\n## C#\n## C# ##\n## Trailing ###   \n#   Multiple   \t  spaces  \n",
+      "totalLines": 17,
+      "preamble": null,
+      "headings": [
+        {
+          "id": "1",
+          "level": 1,
+          "title": "One",
+          "headingPath": [
+            "One"
+          ],
+          "startLine": 1,
+          "endLine": 1,
+          "childCount": 5
+        },
+        {
+          "id": "1.1",
+          "level": 2,
+          "title": "Two",
+          "headingPath": [
+            "One",
+            "Two"
+          ],
+          "startLine": 2,
+          "endLine": 2,
+          "childCount": 1
+        },
+        {
+          "id": "1.1.1",
+          "level": 3,
+          "title": "Three",
+          "headingPath": [
+            "One",
+            "Two",
+            "Three"
+          ],
+          "startLine": 3,
+          "endLine": 3,
+          "childCount": 1
+        },
+        {
+          "id": "1.1.1.1",
+          "level": 4,
+          "title": "Four",
+          "headingPath": [
+            "One",
+            "Two",
+            "Three",
+            "Four"
+          ],
+          "startLine": 4,
+          "endLine": 4,
+          "childCount": 1
+        },
+        {
+          "id": "1.1.1.1.1",
+          "level": 5,
+          "title": "Five",
+          "headingPath": [
+            "One",
+            "Two",
+            "Three",
+            "Four",
+            "Five"
+          ],
+          "startLine": 5,
+          "endLine": 5,
+          "childCount": 1
+        },
+        {
+          "id": "1.1.1.1.1.1",
+          "level": 6,
+          "title": "Six",
+          "headingPath": [
+            "One",
+            "Two",
+            "Three",
+            "Four",
+            "Five",
+            "Six"
+          ],
+          "startLine": 6,
+          "endLine": 11,
+          "childCount": 0
+        },
+        {
+          "id": "1.2",
+          "level": 2,
+          "title": "Heading",
+          "headingPath": [
+            "One",
+            "Heading"
+          ],
+          "startLine": 12,
+          "endLine": 12,
+          "childCount": 0
+        },
+        {
+          "id": "1.3",
+          "level": 2,
+          "title": "C#",
+          "headingPath": [
+            "One",
+            "C#"
+          ],
+          "startLine": 13,
+          "endLine": 13,
+          "childCount": 0
+        },
+        {
+          "id": "1.4",
+          "level": 2,
+          "title": "C#",
+          "headingPath": [
+            "One",
+            "C#"
+          ],
+          "startLine": 14,
+          "endLine": 14,
+          "childCount": 0
+        },
+        {
+          "id": "1.5",
+          "level": 2,
+          "title": "Trailing",
+          "headingPath": [
+            "One",
+            "Trailing"
+          ],
+          "startLine": 15,
+          "endLine": 15,
+          "childCount": 0
+        },
+        {
+          "id": "2",
+          "level": 1,
+          "title": "Multiple spaces",
+          "headingPath": [
+            "Multiple spaces"
+          ],
+          "startLine": 16,
+          "endLine": 17,
+          "childCount": 0
+        }
+      ]
+    },
+    {
+      "name": "setext_headings_single_and_multiline",
+      "content": "Top Title\n=========\nintro\n\nSub Title\n---------\nbody\n\nLine 1\nLine 2\n===\nafter multiline\n\nPara before hr\n\n---\n\n# ATX Heading\n---\nLine with hashes ##\n---\n| a | b |\n|---|---|\n| 1 | 2 |\n",
+      "totalLines": 25,
+      "preamble": null,
+      "headings": [
+        {
+          "id": "1",
+          "level": 1,
+          "title": "Top Title",
+          "headingPath": [
+            "Top Title"
+          ],
+          "startLine": 1,
+          "endLine": 4,
+          "childCount": 1
+        },
+        {
+          "id": "1.1",
+          "level": 2,
+          "title": "Sub Title",
+          "headingPath": [
+            "Top Title",
+            "Sub Title"
+          ],
+          "startLine": 5,
+          "endLine": 8,
+          "childCount": 0
+        },
+        {
+          "id": "2",
+          "level": 1,
+          "title": "Line 1 Line 2",
+          "headingPath": [
+            "Line 1 Line 2"
+          ],
+          "startLine": 9,
+          "endLine": 17,
+          "childCount": 0
+        },
+        {
+          "id": "3",
+          "level": 1,
+          "title": "ATX Heading",
+          "headingPath": [
+            "ATX Heading"
+          ],
+          "startLine": 18,
+          "endLine": 19,
+          "childCount": 1
+        },
+        {
+          "id": "3.1",
+          "level": 2,
+          "title": "Line with hashes ##",
+          "headingPath": [
+            "ATX Heading",
+            "Line with hashes ##"
+          ],
+          "startLine": 20,
+          "endLine": 25,
+          "childCount": 0
+        }
+      ]
+    },
+    {
+      "name": "fenced_code_blocks_backtick_and_tilde",
+      "content": "# Before\n```rust\n# Not a heading\n~~~\n## Still inside backticks\n```\n~~~~\n## Not a heading in tilde\n~~~\n### Shorter tilde does not close\n~~~~\n```\n# Inside\n``` not a closing fence\n# Still inside\n```\n```js `bad`\n# Real After Bad Backtick Info\n",
+      "totalLines": 19,
+      "preamble": null,
+      "headings": [
+        {
+          "id": "1",
+          "level": 1,
+          "title": "Before",
+          "headingPath": [
+            "Before"
+          ],
+          "startLine": 1,
+          "endLine": 17,
+          "childCount": 0
+        },
+        {
+          "id": "2",
+          "level": 1,
+          "title": "Real After Bad Backtick Info",
+          "headingPath": [
+            "Real After Bad Backtick Info"
+          ],
+          "startLine": 18,
+          "endLine": 19,
+          "childCount": 0
+        }
+      ]
+    },
+    {
+      "name": "unclosed_fence_at_eof",
+      "content": "# Real Before Fence\n```\n# Suppressed Until EOF\n## Also Suppressed\n",
+      "totalLines": 5,
+      "preamble": null,
+      "headings": [
+        {
+          "id": "1",
+          "level": 1,
+          "title": "Real Before Fence",
+          "headingPath": [
+            "Real Before Fence"
+          ],
+          "startLine": 1,
+          "endLine": 5,
+          "childCount": 0
+        }
+      ]
+    },
+    {
+      "name": "indented_code_blocks",
+      "content": "Intro\n\n    # Indented 4 spaces\n\t## Indented with tab\n\n    code line\n---\n# Real Heading\n",
+      "totalLines": 9,
+      "preamble": {
+        "startLine": 1,
+        "endLine": 7
+      },
+      "headings": [
+        {
+          "id": "1",
+          "level": 1,
+          "title": "Real Heading",
+          "headingPath": [
+            "Real Heading"
+          ],
+          "startLine": 8,
+          "endLine": 9,
+          "childCount": 0
+        }
+      ]
+    },
+    {
+      "name": "blockquotes_and_lazy_lines",
+      "content": "> # Quoted ATX\n> text\n> ---\n\n> quote line\n---\n\n> quote before real\n# Real After Quote\nbody\n",
+      "totalLines": 11,
+      "preamble": {
+        "startLine": 1,
+        "endLine": 8
+      },
+      "headings": [
+        {
+          "id": "1",
+          "level": 1,
+          "title": "Real After Quote",
+          "headingPath": [
+            "Real After Quote"
+          ],
+          "startLine": 9,
+          "endLine": 11,
+          "childCount": 0
+        }
+      ]
+    },
+    {
+      "name": "lists_tight_and_loose",
+      "content": "- # Listed ATX\n- item\n  ## Indented under list\n\n  ### Loose list indented\n1. ordered\n   ## Ordered sub\n- fence in list\n  ```ts\n  # Not a heading\n  ```\n- item before real\n# Real After List\nbody\n",
+      "totalLines": 15,
+      "preamble": {
+        "startLine": 1,
+        "endLine": 12
+      },
+      "headings": [
+        {
+          "id": "1",
+          "level": 1,
+          "title": "Real After List",
+          "headingPath": [
+            "Real After List"
+          ],
+          "startLine": 13,
+          "endLine": 15,
+          "childCount": 0
+        }
+      ]
+    },
+    {
+      "name": "html_blocks_and_comments",
+      "content": "<!--\n# Not a heading in HTML comment\n-->\n# After Comment\n<div>\n# Not a heading in div\n</div>\n\n# After Div Blank\nbody\n",
+      "totalLines": 11,
+      "preamble": {
+        "startLine": 1,
+        "endLine": 3
+      },
+      "headings": [
+        {
+          "id": "1",
+          "level": 1,
+          "title": "After Comment",
+          "headingPath": [
+            "After Comment"
+          ],
+          "startLine": 4,
+          "endLine": 8,
+          "childCount": 0
+        },
+        {
+          "id": "2",
+          "level": 1,
+          "title": "After Div Blank",
+          "headingPath": [
+            "After Div Blank"
+          ],
+          "startLine": 9,
+          "endLine": 11,
+          "childCount": 0
+        }
+      ]
+    },
+    {
+      "name": "skipped_heading_levels",
+      "content": "## A\n#### B\n## C\n### D\n# E\n### F\n",
+      "totalLines": 7,
+      "preamble": null,
+      "headings": [
+        {
+          "id": "1",
+          "level": 2,
+          "title": "A",
+          "headingPath": [
+            "A"
+          ],
+          "startLine": 1,
+          "endLine": 1,
+          "childCount": 1
+        },
+        {
+          "id": "1.1",
+          "level": 4,
+          "title": "B",
+          "headingPath": [
+            "A",
+            "B"
+          ],
+          "startLine": 2,
+          "endLine": 2,
+          "childCount": 0
+        },
+        {
+          "id": "2",
+          "level": 2,
+          "title": "C",
+          "headingPath": [
+            "C"
+          ],
+          "startLine": 3,
+          "endLine": 3,
+          "childCount": 1
+        },
+        {
+          "id": "2.1",
+          "level": 3,
+          "title": "D",
+          "headingPath": [
+            "C",
+            "D"
+          ],
+          "startLine": 4,
+          "endLine": 4,
+          "childCount": 0
+        },
+        {
+          "id": "3",
+          "level": 1,
+          "title": "E",
+          "headingPath": [
+            "E"
+          ],
+          "startLine": 5,
+          "endLine": 5,
+          "childCount": 1
+        },
+        {
+          "id": "3.1",
+          "level": 3,
+          "title": "F",
+          "headingPath": [
+            "E",
+            "F"
+          ],
+          "startLine": 6,
+          "endLine": 7,
+          "childCount": 0
+        }
+      ]
+    },
+    {
+      "name": "duplicate_sibling_titles",
+      "content": "## Notes\nfirst\n### Sub\nfirst sub\n## Notes\nsecond\n### Sub\nsecond sub\n",
+      "totalLines": 9,
+      "preamble": null,
+      "headings": [
+        {
+          "id": "1",
+          "level": 2,
+          "title": "Notes",
+          "headingPath": [
+            "Notes"
+          ],
+          "startLine": 1,
+          "endLine": 2,
+          "childCount": 1
+        },
+        {
+          "id": "1.1",
+          "level": 3,
+          "title": "Sub",
+          "headingPath": [
+            "Notes",
+            "Sub"
+          ],
+          "startLine": 3,
+          "endLine": 4,
+          "childCount": 0
+        },
+        {
+          "id": "2",
+          "level": 2,
+          "title": "Notes",
+          "headingPath": [
+            "Notes"
+          ],
+          "startLine": 5,
+          "endLine": 6,
+          "childCount": 1
+        },
+        {
+          "id": "2.1",
+          "level": 3,
+          "title": "Sub",
+          "headingPath": [
+            "Notes",
+            "Sub"
+          ],
+          "startLine": 7,
+          "endLine": 9,
+          "childCount": 0
+        }
+      ]
+    },
+    {
+      "name": "special_chars_in_headings",
+      "content": "# Queue #7 & #8\nbody\n## A > B > C\nbody\n### `code` & **Bold** [link](https://example.com)\nbody\n",
+      "totalLines": 7,
+      "preamble": null,
+      "headings": [
+        {
+          "id": "1",
+          "level": 1,
+          "title": "Queue #7 & #8",
+          "headingPath": [
+            "Queue #7 & #8"
+          ],
+          "startLine": 1,
+          "endLine": 2,
+          "childCount": 1
+        },
+        {
+          "id": "1.1",
+          "level": 2,
+          "title": "A > B > C",
+          "headingPath": [
+            "Queue #7 & #8",
+            "A > B > C"
+          ],
+          "startLine": 3,
+          "endLine": 4,
+          "childCount": 1
+        },
+        {
+          "id": "1.1.1",
+          "level": 3,
+          "title": "`code` & **Bold** [link](https://example.com)",
+          "headingPath": [
+            "Queue #7 & #8",
+            "A > B > C",
+            "`code` & **Bold** [link](https://example.com)"
+          ],
+          "startLine": 5,
+          "endLine": 7,
+          "childCount": 0
+        }
+      ]
+    },
+    {
+      "name": "empty_document",
+      "content": "",
+      "totalLines": 1,
+      "preamble": {
+        "startLine": 1,
+        "endLine": 1
+      },
+      "headings": []
+    },
+    {
+      "name": "preamble_only_short",
+      "content": "Just some plain text.\n\nSecond paragraph without any headings.\n",
+      "totalLines": 4,
+      "preamble": {
+        "startLine": 1,
+        "endLine": 4
+      },
+      "headings": []
+    },
+    {
+      "name": "long_preamble_over_800_tokens",
+      "longPreamble": true,
+      "content": "Paragraph 1 words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words\n\nParagraph 2 words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words\n\nParagraph 3 words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words\n\nParagraph 4 words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words\n\nParagraph 5 words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words\n\nParagraph 6 words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words\n\nParagraph 7 words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words\n\nParagraph 8 words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words\n\nParagraph 9 words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words\n\nParagraph 10 words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words\n\nParagraph 11 words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words\n\nParagraph 12 words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words words\n\n# Real Heading\nbody\n## Real Subheading\nmore body\n",
+      "totalLines": 29,
+      "preamble": null,
+      "headings": [
+        {
+          "id": "1",
+          "level": 1,
+          "title": "Paragraph 1 words words words words words words words words",
+          "headingPath": [
+            "Paragraph 1 words words words words words words words words"
+          ],
+          "startLine": 1,
+          "endLine": 12,
+          "childCount": 0
+        },
+        {
+          "id": "2",
+          "level": 1,
+          "title": "Paragraph 7 words words words words words words words words",
+          "headingPath": [
+            "Paragraph 7 words words words words words words words words"
+          ],
+          "startLine": 13,
+          "endLine": 24,
+          "childCount": 0
+        },
+        {
+          "id": "3",
+          "level": 1,
+          "title": "Real Heading",
+          "headingPath": [
+            "Real Heading"
+          ],
+          "startLine": 25,
+          "endLine": 26,
+          "childCount": 1
+        },
+        {
+          "id": "3.1",
+          "level": 2,
+          "title": "Real Subheading",
+          "headingPath": [
+            "Real Heading",
+            "Real Subheading"
+          ],
+          "startLine": 27,
+          "endLine": 29,
+          "childCount": 0
+        }
+      ]
+    },
+    {
+      "name": "unicode_and_emoji",
+      "content": "# 日本語 🎉 heading\nテキスト\n## Café — naïve résumé\nbody\n🚀 Launch\n=========\ndone\n",
+      "totalLines": 8,
+      "preamble": null,
+      "headings": [
+        {
+          "id": "1",
+          "level": 1,
+          "title": "日本語 🎉 heading",
+          "headingPath": [
+            "日本語 🎉 heading"
+          ],
+          "startLine": 1,
+          "endLine": 2,
+          "childCount": 1
+        },
+        {
+          "id": "1.1",
+          "level": 2,
+          "title": "Café — naïve résumé",
+          "headingPath": [
+            "日本語 🎉 heading",
+            "Café — naïve résumé"
+          ],
+          "startLine": 3,
+          "endLine": 3,
+          "childCount": 0
+        },
+        {
+          "id": "2",
+          "level": 1,
+          "title": "body 🚀 Launch",
+          "headingPath": [
+            "body 🚀 Launch"
+          ],
+          "startLine": 4,
+          "endLine": 8,
+          "childCount": 0
+        }
+      ]
+    },
+    {
+      "name": "crlf_line_endings",
+      "content": "---\r\n# yaml comment\r\ntitle: CRLF Test\r\n---\r\nIntro\r\n# First\r\n```sh\r\n# not a heading\r\n```\r\nSecond Setext\r\n-------------\r\nBody\r\n",
+      "totalLines": 13,
+      "preamble": {
+        "startLine": 1,
+        "endLine": 5
+      },
+      "headings": [
+        {
+          "id": "1",
+          "level": 1,
+          "title": "First",
+          "headingPath": [
+            "First"
+          ],
+          "startLine": 6,
+          "endLine": 9,
+          "childCount": 1
+        },
+        {
+          "id": "1.1",
+          "level": 2,
+          "title": "Second Setext",
+          "headingPath": [
+            "First",
+            "Second Setext"
+          ],
+          "startLine": 10,
+          "endLine": 13,
+          "childCount": 0
+        }
+      ]
+    },
+    {
+      "name": "no_trailing_newline",
+      "content": "# First\nline 2\n## Second\nlast line",
+      "totalLines": 4,
+      "preamble": null,
+      "headings": [
+        {
+          "id": "1",
+          "level": 1,
+          "title": "First",
+          "headingPath": [
+            "First"
+          ],
+          "startLine": 1,
+          "endLine": 2,
+          "childCount": 1
+        },
+        {
+          "id": "1.1",
+          "level": 2,
+          "title": "Second",
+          "headingPath": [
+            "First",
+            "Second"
+          ],
+          "startLine": 3,
+          "endLine": 4,
+          "childCount": 0
+        }
+      ]
+    },
+    {
+      "name": "leading_spaces_0_to_4",
+      "content": "# Zero\n # One\n  ## Two\n   ### Three\n    #### Four Is Indented Code\n   ```\n   # Inside 3-space fence\n   ```\n   Setext\n   ------\n",
+      "totalLines": 11,
+      "preamble": null,
+      "headings": [
+        {
+          "id": "1",
+          "level": 1,
+          "title": "Zero",
+          "headingPath": [
+            "Zero"
+          ],
+          "startLine": 1,
+          "endLine": 1,
+          "childCount": 0
+        },
+        {
+          "id": "2",
+          "level": 1,
+          "title": "One",
+          "headingPath": [
+            "One"
+          ],
+          "startLine": 2,
+          "endLine": 2,
+          "childCount": 2
+        },
+        {
+          "id": "2.1",
+          "level": 2,
+          "title": "Two",
+          "headingPath": [
+            "One",
+            "Two"
+          ],
+          "startLine": 3,
+          "endLine": 3,
+          "childCount": 1
+        },
+        {
+          "id": "2.1.1",
+          "level": 3,
+          "title": "Three",
+          "headingPath": [
+            "One",
+            "Two",
+            "Three"
+          ],
+          "startLine": 4,
+          "endLine": 8,
+          "childCount": 0
+        },
+        {
+          "id": "2.2",
+          "level": 2,
+          "title": "Setext",
+          "headingPath": [
+            "One",
+            "Setext"
+          ],
+          "startLine": 9,
+          "endLine": 11,
+          "childCount": 0
+        }
+      ]
+    }
+  ]
+}
