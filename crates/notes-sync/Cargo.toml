@@ -45,11 +45,13 @@ serde_json.workspace = true
 
 # Error handling
 anyhow.workspace = true
+thiserror.workspace = true
 
 # JSON Schema for tool parameters
 schemars = "1.0"
 
-# URL encoding
+# URL parsing & encoding
+url = "2"
 urlencoding = "2.1"
 
 # Platform directories (home dir, etc.)
